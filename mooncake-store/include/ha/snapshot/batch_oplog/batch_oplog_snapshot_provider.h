@@ -37,18 +37,21 @@ class BatchOpLogSnapshotProvider final {
    public:
     BatchOpLogSnapshotProvider(std::string cluster_id, HaKvBackend& backend,
                                SnapshotObjectStore& object_store,
-                               std::string snapshot_root);
+                               std::string snapshot_root,
+                               std::string source_id = {});
 
     tl::expected<BatchOpLogSnapshotRestoreResult, ErrorCode> RestoreBaseline(
         StandbyMetadataStore& metadata, StandbySegmentRegistry& registry,
         OpLogApplier* applier = nullptr, uint64_t minimum_snapshot_batch = 0,
-        std::function<bool()> cancelled = {});
+        std::function<bool()> cancelled = {},
+        const std::vector<SnapshotObjectStore*>& peers = {});
 
    private:
     std::string cluster_id_;
     HaKvBackend& backend_;
     SnapshotObjectStore& object_store_;
     std::string snapshot_root_;
+    std::string source_id_;
 };
 
 }  // namespace mooncake

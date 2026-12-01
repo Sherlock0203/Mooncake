@@ -25,6 +25,12 @@ endif()
 include(${CMAKE_CURRENT_LIST_DIR}/../../mooncake-common/FindSpDiag.cmake)
 add_subdirectory(common)
 add_subdirectory(transport)
+# transport.cpp includes transfer_spdiag.h, which pulls in spdiag/auto_perf.h.
+# transport is an OBJECT library, so linking SpDiag only into transfer_engine
+# comes too late: its objects are compiled with transport's own usage
+# requirements and the header (or the SPDIAG_DISABLE definition of the mock
+# layer) would be missing.
+target_link_libraries(transport PRIVATE SpDiag::spdiag_lib)
 
 # EFA library path is set globally via common.cmake (LIBFABRIC_LIB_DIR)
 

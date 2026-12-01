@@ -30,9 +30,17 @@ std::string JoinStrings(const std::vector<std::string>& parts) {
 
 }  // namespace
 
-InterMasterRpcClient::InterMasterRpcClient()
-    : pool_accessor_(GetStoreRpcClientIoContextPool(),
-                     detail::MakeMasterRpcClientPoolConfig()) {}
+InterMasterRpcClient::InterMasterRpcClient(bool control_probe)
+    : pool_accessor_(GetStoreRpcClientIoContextPool(), [control_probe] {
+          auto config = detail::MakeMasterRpcClientPoolConfig(control_probe);
+          if (control_probe) {
+              config.client_config.connect_timeout_duration =
+                  std::chrono::milliseconds(200);
+              config.client_config.request_timeout_duration =
+                  std::chrono::milliseconds(200);
+          }
+          return config;
+      }()) {}
 
 InterMasterRpcClient::~InterMasterRpcClient() { Stop(); }
 
@@ -82,15 +90,33 @@ void InterMasterRpcClient::Stop() {
 void InterMasterRpcClient::UpdateMembers(
     const std::vector<MasterRegistration>& members) {
     std::unordered_map<std::string, std::string> next;
+    decltype(snapshot_peers_) next_snapshot_peers;
+    std::lock_guard<std::mutex> lock(members_mutex_);
     next.reserve(members.size());
     for (const auto& m : members) {
         if (m.master_id.empty() || m.address.empty()) {
             continue;
         }
         next[m.master_id] = m.address;
+        const auto colon = m.address.rfind(':');
+        const bool dedicated = m.snapshot_rpc_port > 0 &&
+                               m.snapshot_rpc_port <= UINT16_MAX &&
+                               colon != std::string::npos && colon > 0;
+        const auto endpoint = dedicated
+            ? m.address.substr(0, colon + 1) + std::to_string(m.snapshot_rpc_port)
+            : m.address;
+        const auto previous = snapshot_peers_.find(m.master_id);
+        if (previous != snapshot_peers_.end() &&
+            previous->second->endpoint == endpoint &&
+            previous->second->dedicated == dedicated) {
+            next_snapshot_peers.emplace(m.master_id, previous->second);
+        } else {
+            next_snapshot_peers.emplace(
+                m.master_id, std::make_shared<SnapshotPeerConnection>(endpoint, dedicated));
+        }
     }
 
-    std::lock_guard<std::mutex> lock(members_mutex_);
+    snapshot_peers_ = std::move(next_snapshot_peers);
     if (next != members_) {
         std::vector<std::string> joined, left;
         for (const auto& [id, addr] : next) {
@@ -154,10 +180,10 @@ size_t InterMasterRpcClient::HandshakeAll(const std::string& self_master_id) {
         if (result.has_value()) {
             ++ok_count;
             LOG(INFO) << "InterMasterRpc handshake ok: peer="
-                      << result.value().master_id
-                      << " address=" << m.address
+                      << result.value().master_id << " address=" << m.address
                       << " lease_id=" << result.value().lease_id
-                      << " owned_slots=" << result.value().owned_slot_count
+                      << " owned_partitions="
+                      << result.value().owned_partition_count
                       << " version=" << result.value().version;
         } else {
             LOG(WARNING) << "InterMasterRpc handshake failed: peer="
@@ -168,20 +194,103 @@ size_t InterMasterRpcClient::HandshakeAll(const std::string& self_master_id) {
     return ok_count;
 }
 
+tl::expected<SnapshotObjectSlice, ErrorCode> InterMasterRpcClient::ReadPartitionSnapshot(
+    const std::string& peer, const std::string& cluster, uint32_t partition,
+    const std::string& key, uint64_t offset, uint64_t length) {
+    return InvokeSnapshotRpc<&PartitionSnapshotRpcService::Read,
+                             &WrappedMasterService::InterMasterReadPartitionSnapshot,
+                             SnapshotObjectSlice>(peer, cluster, partition, key, offset, length);
+}
+
+tl::expected<bool, ErrorCode> InterMasterRpcClient::RetainPartitionSnapshots(
+    const std::string& peer, const std::string& cluster, uint32_t partition,
+    const std::string& source, const std::string& token, const std::string& latest,
+    const std::string& fallback) {
+    return InvokeSnapshotRpc<&PartitionSnapshotRpcService::Retain,
+                             &WrappedMasterService::InterMasterRetainPartitionSnapshots,
+                             bool>(peer, cluster, partition, source, token, latest, fallback);
+}
+
+tl::expected<bool, ErrorCode> InterMasterRpcClient::StagePartitionSnapshot(
+    const std::string& peer, const std::string& cluster, uint32_t partition,
+    const std::string& source, const std::string& token, const std::string& candidate) {
+    return InvokeSnapshotRpc<&PartitionSnapshotRpcService::Stage,
+                             &WrappedMasterService::InterMasterStagePartitionSnapshot,
+                             bool>(peer, cluster, partition, source, token, candidate);
+}
+
+template <auto Method, auto LegacyMethod, typename ReturnType, typename... Args>
+tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::InvokeSnapshotRpc(
+    const std::string& peer, Args&&... args) {
+    std::shared_ptr<SnapshotPeerConnection> connection;
+    std::string business_endpoint;
+    {
+        std::lock_guard<std::mutex> lock(members_mutex_);
+        const auto entry = snapshot_peers_.find(peer);
+        if (entry == snapshot_peers_.end()) {
+            return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        connection = entry->second;
+        business_endpoint = members_.at(peer);
+    }
+    // The advertised port can change at every restart. Keep a connection per
+    // current peer instead of leaving old addresses in the process-wide pool.
+    std::lock_guard<std::mutex> lock(connection->mutex);
+    std::unique_ptr<coro_rpc::coro_rpc_client> legacy_client;
+    if (!connection->client) {
+        const auto config = detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
+        auto client = std::make_unique<coro_rpc::coro_rpc_client>(
+            GetStoreRpcClientIoContextPool().get_executor(), config.client_config);
+        const auto error = async_simple::coro::syncAwait(
+            client->connect(connection->endpoint));
+        if (!error.val()) {
+            connection->client = std::move(client);
+        } else if (connection->dedicated) {
+            // A network may allow the serving address only. Fall back before
+            // any request is sent to avoid issuing a duplicate retention.
+            legacy_client = std::make_unique<coro_rpc::coro_rpc_client>(
+                GetStoreRpcClientIoContextPool().get_executor(),
+                config.client_config);
+            if (async_simple::coro::syncAwait(
+                    legacy_client->connect(business_endpoint)).val()) {
+                return tl::make_unexpected(ErrorCode::RPC_FAIL);
+            }
+        } else {
+            VLOG(1) << "Snapshot RPC connect failed peer=" << peer
+                    << " error=" << error.message();
+            return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        }
+    }
+    auto& client = legacy_client ? *legacy_client : *connection->client;
+    auto result = connection->dedicated && !legacy_client
+        ? async_simple::coro::syncAwait(
+              client.call<Method>(std::forward<Args>(args)...))
+        : async_simple::coro::syncAwait(
+              client.call<LegacyMethod>(std::forward<Args>(args)...));
+    if (!result) {
+        const auto error = result.error().code == coro_rpc::errc::timed_out
+                               ? ErrorCode::RPC_TIMEOUT : ErrorCode::RPC_FAIL;
+        connection->client.reset();
+        return tl::make_unexpected(error);
+    }
+    return std::move(result.value());
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 InterMasterRpcClient::AllocateReplicas(
     const std::string& master_id, const std::string& tenant_id,
     const std::string& key, uint64_t slice_length, uint64_t replica_num,
     const std::vector<std::string>& preferred_segments,
-    uint64_t allocation_token) {
+    uint64_t allocation_token, uint64_t owner_epoch) {
     auto address = ResolveAddress(master_id);
     if (!address) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return invoke_rpc<&WrappedMasterService::InterMasterAllocateReplicas,
-                      std::vector<Replica::Descriptor>>(
+    return invoke_rpc<
+        &WrappedMasterService::InterMasterAllocateReplicasForEpoch,
+        std::vector<Replica::Descriptor>>(
         *address, tenant_id, key, slice_length, replica_num, preferred_segments,
-        allocation_token);
+        allocation_token, owner_epoch);
 }
 
 tl::expected<bool, ErrorCode> InterMasterRpcClient::FreeReplicas(
@@ -259,18 +368,20 @@ InterMasterRpcClient::UpsertStart(const std::string& master_id,
         *address, client_id, key, tenant_id, slice_length, config);
 }
 
-tl::expected<SlotMetadataExport, ErrorCode> InterMasterRpcClient::ExportSlot(
-    const std::string& master_id, uint16_t slot,
-    const std::string& requester_master_id) {
+tl::expected<PartitionMetadataExport, ErrorCode>
+InterMasterRpcClient::ExportPartition(const std::string& master_id,
+                                      uint16_t slot,
+                                      const std::string& requester_master_id) {
     auto address = ResolveAddress(master_id);
     if (!address) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return invoke_rpc<&WrappedMasterService::InterMasterExportSlot,
-                      SlotMetadataExport>(*address, slot, requester_master_id);
+                      PartitionMetadataExport>(*address, slot,
+                                               requester_master_id);
 }
 
-tl::expected<bool, ErrorCode> InterMasterRpcClient::AckSlotImported(
+tl::expected<bool, ErrorCode> InterMasterRpcClient::AckPartitionImported(
     const std::string& master_id, uint16_t slot,
     const std::string& importer_master_id) {
     auto address = ResolveAddress(master_id);
@@ -281,42 +392,42 @@ tl::expected<bool, ErrorCode> InterMasterRpcClient::AckSlotImported(
         *address, slot, importer_master_id);
 }
 
-tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
-InterMasterRpcClient::ExportSlotBatch(const std::string& master_id,
-                                      uint16_t first_slot, uint16_t last_slot,
-                                      const std::string& requester_master_id) {
+tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
+InterMasterRpcClient::ExportPartitionBatch(
+    const std::string& master_id, uint16_t first_partition_id,
+    uint16_t last_partition_id, const std::string& requester_master_id) {
     auto address = ResolveAddress(master_id);
     if (!address) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return invoke_rpc<&WrappedMasterService::InterMasterExportSlotBatch,
-                      std::vector<SlotMetadataExport>>(
-        *address, first_slot, last_slot, requester_master_id);
+                      std::vector<PartitionMetadataExport>>(
+        *address, first_partition_id, last_partition_id, requester_master_id);
 }
 
-tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
-InterMasterRpcClient::ExportSlotBatchGated(const std::string& master_id,
-                                            uint16_t first_slot,
-                                            uint16_t last_slot,
-                                            const std::string& requester_master_id) {
+tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
+InterMasterRpcClient::ExportPartitionBatchGated(
+    const std::string& master_id, uint16_t first_partition_id,
+    uint16_t last_partition_id, const std::string& requester_master_id) {
     auto address = ResolveAddress(master_id);
     if (!address) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return invoke_rpc<&WrappedMasterService::InterMasterExportSlotBatchGated,
-                      std::vector<SlotMetadataExport>>(
-        *address, first_slot, last_slot, requester_master_id);
+                      std::vector<PartitionMetadataExport>>(
+        *address, first_partition_id, last_partition_id, requester_master_id);
 }
 
-tl::expected<bool, ErrorCode> InterMasterRpcClient::AckSlotRangeImported(
-    const std::string& master_id, uint16_t first_slot, uint16_t last_slot,
-    const std::string& importer_master_id) {
+tl::expected<bool, ErrorCode> InterMasterRpcClient::AckPartitionRangeImported(
+    const std::string& master_id, uint16_t first_partition_id,
+    uint16_t last_partition_id, const std::string& importer_master_id) {
     auto address = ResolveAddress(master_id);
     if (!address) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return invoke_rpc<&WrappedMasterService::InterMasterAckSlotRangeImported,
-                      bool>(*address, first_slot, last_slot, importer_master_id);
+                      bool>(*address, first_partition_id, last_partition_id,
+                            importer_master_id);
 }
 
 void InterMasterRpcClient::EnqueueBroadcastFree(const std::string& tenant_id,
@@ -427,8 +538,8 @@ void InterMasterRpcClient::RefreshLoop() {
                     LOG(INFO) << "InterMasterRpc handshake ok (new peer): peer="
                               << result.value().master_id
                               << " lease_id=" << result.value().lease_id
-                              << " owned_slots="
-                              << result.value().owned_slot_count
+                              << " owned_partitions="
+                              << result.value().owned_partition_count
                               << " version=" << result.value().version;
                 } else {
                     LOG(WARNING)
@@ -482,6 +593,13 @@ tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::invoke_rpc(
             }
         }());
     return rpc_result;
+}
+
+tl::expected<bool, ErrorCode> InterMasterRpcClient::ProbeEtcdOutage(
+    const std::string& address, const std::string& cluster,
+    const std::string& master_id) {
+    return invoke_rpc<&WrappedMasterService::InterMasterEtcdOutage, bool>(
+        address, cluster, master_id);
 }
 
 // Explicit instantiation is not required: invoke_rpc is only used within

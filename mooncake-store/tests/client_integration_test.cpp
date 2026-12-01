@@ -25,7 +25,7 @@
 #include "client_service.h"
 #include "topology.h"
 #include "real_client.h"
-#include "cvm/slot_hash.h"
+#include "cvm/partition_hash.h"
 #include "types.h"
 #include "common/client_buffer_allocation.h"
 #include "test_server_helpers.h"
@@ -1639,11 +1639,11 @@ TEST_F(ClientIntegrationTest, BatchPutMixedGroupIdsThroughClient) {
     auto find_group_id_on_different_shard = [](const std::string& key) {
         static constexpr size_t kMetadataShardCountForTest = 1024;
         const size_t key_shard =
-            cvm::KeySlot(TenantId::Default(), key) %
+            cvm::KeyToPartitionId(TenantId::Default(), key) %
             kMetadataShardCountForTest;
         for (int i = 0; i < 10000; ++i) {
             std::string group_id = key + "_group_" + std::to_string(i);
-            if (cvm::KeySlot(TenantId::Default(), group_id) %
+            if (cvm::KeyToPartitionId(TenantId::Default(), group_id) %
                     kMetadataShardCountForTest !=
                 key_shard) {
                 return group_id;

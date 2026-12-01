@@ -108,7 +108,11 @@ class FakeBackend final : public HaKvBackend {
 class RecordingObjectStore final : public SnapshotObjectStore {
    public:
     tl::expected<void, std::string> UploadBuffer(
-        const std::string&, const std::vector<uint8_t>&) override {
+        const std::string& key, const std::vector<uint8_t>& bytes) override {
+        objects[key] = bytes;
+        if (key == corrupt_write_key && !bytes.empty()) {
+            objects[key].front() ^= 1;
+        }
         return {};
     }
 
@@ -125,9 +129,9 @@ class RecordingObjectStore final : public SnapshotObjectStore {
         return {};
     }
 
-    tl::expected<void, std::string> UploadString(const std::string&,
-                                                 const std::string&) override {
-        return {};
+    tl::expected<void, std::string> UploadString(const std::string& key,
+                                                 const std::string& value) override {
+        return UploadBuffer(key, {value.begin(), value.end()});
     }
 
     tl::expected<void, std::string> DownloadString(
@@ -169,6 +173,7 @@ class RecordingObjectStore final : public SnapshotObjectStore {
 
     bool checksums{true}, bad_checksum{false}, inspection_error{false};
     size_t buffer_downloads{0};
+    std::string corrupt_write_key;
     std::string failed_download_key;
     std::vector<std::string> downloaded_keys;
     std::vector<std::string> deleted;
@@ -258,6 +263,47 @@ class PruningTest : public ::testing::Test {
                                          "snapshots"};
     std::string latest, fallback;
 };
+
+TEST_F(PruningTest, RetainedCopyPublishesDescriptorAfterArtifactValidation) {
+    RecordingObjectStore peer;
+    const auto corrupt_chunk = ha::BuildBatchOpLogSnapshotObjectChunkKey(
+        "snapshots", "20-101", 0);
+    const auto descriptor = ha::BuildBatchOpLogSnapshotDescriptorKey(
+        "snapshots", "20-101");
+    const auto valid = store.objects.at(corrupt_chunk);
+    store.objects[corrupt_chunk] = {'x'};
+    auto active = [] { return false; };
+    EXPECT_FALSE(RetainBatchOpLogSnapshot(store, peer, "snapshots", latest, active));
+    EXPECT_FALSE(peer.objects.contains(descriptor));
+    store.objects[corrupt_chunk] = valid;
+    ASSERT_TRUE(RetainBatchOpLogSnapshot(store, peer, "snapshots", latest, active));
+    ASSERT_TRUE(peer.objects.contains(corrupt_chunk));
+    ASSERT_TRUE(peer.objects.contains(descriptor));
+    EXPECT_EQ(peer.objects.at(corrupt_chunk), valid);
+    EXPECT_EQ(peer.objects.at(descriptor), store.objects.at(descriptor));
+    EXPECT_TRUE(RetainBatchOpLogSnapshot(peer, peer, "snapshots", latest, active));
+}
+
+TEST_F(PruningTest, RetainedCopyRejectsCorruptDestinationWrites) {
+    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(latest);
+    ASSERT_TRUE(descriptor);
+    const auto descriptor_key = ha::BuildBatchOpLogSnapshotDescriptorKey(
+        "snapshots", descriptor->snapshot_id);
+    for (const auto& key : {
+             ha::BuildBatchOpLogSnapshotObjectChunkKey(
+                 "snapshots", descriptor->snapshot_id, 0),
+             descriptor->manifest_key, descriptor_key}) {
+        SCOPED_TRACE(key);
+        RecordingObjectStore destination;
+        destination.corrupt_write_key = key;
+        const auto active = [] { return false; };
+        EXPECT_FALSE(RetainBatchOpLogSnapshot(
+            store, destination, "snapshots", latest, active));
+        if (key != descriptor_key) {
+            EXPECT_FALSE(destination.objects.contains(descriptor_key));
+        }
+    }
+}
 
 TEST_F(PruningTest, MissingWeightArtifactDoesNotAdvanceFloorOrDeleteLog) {
     latest = AddSnapshot(store, 20, 101, true);

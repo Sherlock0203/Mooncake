@@ -86,7 +86,8 @@ ErrorCode OpLogBatchStorage::InitDurablePrefix(DurablePrefix& prefix) {
     if (!IsValidClusterId()) {
         return ErrorCode::INVALID_PARAMS;
     }
-    ErrorCode err = RejectLegacyLayout();
+    ErrorCode err =
+        source_id_.starts_with("p/") ? ErrorCode::OK : RejectLegacyLayout();
     if (err != ErrorCode::OK) {
         return err;
     }
@@ -154,7 +155,7 @@ ErrorCode OpLogBatchStorage::ReadDurablePrefix(DurablePrefix& prefix) {
     std::string reason;
     if (!DecodeDurablePrefix(value, &prefix, &reason)) {
         LOG(ERROR) << "Failed to decode durable prefix: " << reason;
-        return ErrorCode::INTERNAL_ERROR;
+        return ErrorCode::DESERIALIZE_FAIL;
     }
     return ErrorCode::OK;
 }
@@ -180,7 +181,8 @@ ErrorCode OpLogBatchStorage::ReadCompactionFloor(uint64_t& floor) const {
     if (!IsValidClusterId()) return ErrorCode::INVALID_PARAMS;
     std::string value;
     const auto err = backend_.Get(
-        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_), value);
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_, source_id_),
+        value);
     if (err != ErrorCode::OK) return err;
     uint64_t parsed = 0;
     const auto result =
@@ -465,7 +467,7 @@ ErrorCode OpLogBatchStorage::ReadBatch(uint64_t batch_id,
 
 ErrorCode OpLogBatchStorage::ReadBatchesAfter(
     uint64_t after_batch_id, size_t limit,
-    std::vector<OpLogBatchRecord>& batches) {
+    std::vector<OpLogBatchRecord>& batches, bool serializable) {
     batches.clear();
     if (!IsValidClusterId()) {
         return ErrorCode::INVALID_PARAMS;
@@ -475,8 +477,11 @@ ErrorCode OpLogBatchStorage::ReadBatchesAfter(
     do {
         std::vector<KvPair> kvs;
         const size_t remaining = limit == 0 ? 0 : limit - batches.size();
-        ErrorCode err =
-            backend_.Range(begin_key, range.end_key, remaining, kvs);
+        const auto err =
+            serializable
+                ? backend_.RangeSerializable(begin_key, range.end_key,
+                                             remaining, kvs)
+                : backend_.Range(begin_key, range.end_key, remaining, kvs);
         if (err != ErrorCode::OK) {
             return err;
         }

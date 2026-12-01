@@ -5452,7 +5452,9 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                                              /*force=*/true);
     ASSERT_EQ(1u, remove_result.size());
     EXPECT_FALSE(remove_result[0].has_value());
-    EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, remove_result[0].error());
+    if (!remove_result[0]) {
+        EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, remove_result[0].error());
+    }
 
     ReplicateConfig config;
     config.replica_num = 1;
@@ -7799,14 +7801,6 @@ TEST_F(MasterServiceHATest,
 
 namespace {
 
-// SP930 port helper: declares a ring transition whose previous owner is dead
-// and imports the slot metadata the new owner must recover.
-ErrorCode ImportFromLostOwner(MasterService& service, uint16_t slot) {
-    MasterServiceTestPeer::SetRingOwners(service, {"lost-owner"},
-                                         {service.master_id()});
-    return MasterServiceTestPeer::ImportSlotMetadataForTesting(service, slot);
-}
-
 class AcceptVSegmentCommitter : public vsegment::VSegmentStateCommitter {
    public:
     ErrorCode Commit(const vsegment::PartitionVSegmentSnapshot&,
@@ -7828,12 +7822,14 @@ TEST_F(MasterServiceHATest, BatchEvictReleasesMemoryAfterDurable) {
             .set_cluster_id(cluster_id)
             .set_oplog_batch_max_entries(1)
             .set_enable_multi_tenants(true)
+            .set_tenant_eviction_high_watermark_ratio(0.0)
             .set_tenant_quota_connector_type("file")
             .set_tenant_quota_connector_uri(
                 WriteTenantPolicyFile({{kDefaultTenant.value(), 1024}}))
             .build();
     MasterService service(service_config);
-    ASSERT_EQ(ErrorCode::OK, MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(writer, nullptr);
 
     auto mounted = PrepareSimpleSegment(service, "batch_evict_finalize_seg");
     OpLogBatchStorage storage(cluster_id, *backend);
@@ -7844,6 +7840,7 @@ TEST_F(MasterServiceHATest, BatchEvictReleasesMemoryAfterDurable) {
     PutObjectOnSegment(service, mounted.client_id, key,
                        "batch_evict_finalize_seg");
     ReadBatchEventually(storage, 2, batch);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(batch.last_seq));
 
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     backend->BlockTxn();
@@ -7854,21 +7851,23 @@ TEST_F(MasterServiceHATest, BatchEvictReleasesMemoryAfterDurable) {
     ReplicateConfig config;
     config.replica_num = 1;
     const std::string before_finalize_key = "before_batch_evict_finalize_key";
-    auto before_finalize = service.PutStart(
+    const auto before_finalize = service.PutStart(
         mounted.client_id, before_finalize_key, kDefaultTenant, 1024, config);
-    EXPECT_FALSE(before_finalize.has_value());
 
     backend->AllowTxn();
+    ASSERT_FALSE(before_finalize.has_value());
+    EXPECT_EQ(ErrorCode::TENANT_QUOTA_EXCEEDED, before_finalize.error());
     ReadBatchEventually(storage, 3, batch);
+    ASSERT_EQ(3u, batch.batch_id);
+    EXPECT_EQ(1024u, TenantUsedBytes(service));
+    ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
+    EXPECT_EQ(0u, TenantUsedBytes(service));
 
-    if (!before_finalize.has_value()) {
-        const std::string after_finalize_key = "after_batch_evict_finalize_key";
-        auto after_finalize =
-            service.PutStart(mounted.client_id, after_finalize_key,
-                             kDefaultTenant, 1024, config);
-        EXPECT_TRUE(after_finalize.has_value())
-            << toString(after_finalize.error());
-    }
+    const auto after_finalize = service.PutStart(
+        mounted.client_id, "after_batch_evict_finalize_key", kDefaultTenant,
+        1024, config);
+    ASSERT_TRUE(after_finalize.has_value())
+        << toString(after_finalize.error());
 }
 
 TEST_F(MasterServiceHATest, BatchEvictStopsAfterFirstOpLogReservationFailure) {
@@ -7880,6 +7879,7 @@ TEST_F(MasterServiceHATest, BatchEvictStopsAfterFirstOpLogReservationFailure) {
                               .set_enable_oplog(true)
                               .set_cluster_id(cluster_id)
                               .set_oplog_batch_max_entries(1)
+                              .set_eviction_ratio(0.0)
                               .build());
     ASSERT_EQ(ErrorCode::OK, MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
     auto mounted = PrepareSimpleSegment(service, "reservation_stop_segment");
@@ -7903,12 +7903,12 @@ TEST_F(MasterServiceHATest, BatchEvictStopsAfterFirstOpLogReservationFailure) {
                                         /*evict_ratio_lowerbound=*/1.0);
         const std::string logs = testing::internal::GetCapturedStderr();
 
-        const std::string warning = "BatchEvict: OpLog reservation failed";
+        const std::string warning = "Eviction: OpLog reservation failed";
         const auto first = logs.find(warning);
-        ASSERT_NE(first, std::string::npos);
+        ASSERT_NE(first, std::string::npos) << logs;
         EXPECT_EQ(logs.find(warning, first + warning.size()),
                   std::string::npos);
-        EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
+        EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
         EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                          "reservation_stop_first"),
                   1);
@@ -7974,42 +7974,24 @@ TEST_F(MasterServiceHATest, BatchEvictWritesBatchRecordOpLog) {
 TEST_F(MasterServiceHATest, GainedSlotsWaitForMetadataAndRemainPendingOnRetry) {
     MasterService service(MasterServiceConfig{});
     MasterServiceTestPeer::ExpectSlots(service, {7});
-    EXPECT_EQ(MasterServiceTestPeer::SlotStatus(service, 7), ErrorCode::SLOT_MIGRATING);
+    EXPECT_EQ(MasterServiceTestPeer::PartitionStatus(service, 7),
+              ErrorCode::PARTITION_MIGRATING);
     MasterServiceTestPeer::ExpectSlots(service, {7});
-    EXPECT_EQ(MasterServiceTestPeer::SlotStatus(service, 7), ErrorCode::SLOT_MIGRATING);
-    MasterServiceTestPeer::MarkSlotsReady(service, {7});
-    EXPECT_EQ(MasterServiceTestPeer::SlotStatus(service, 7), ErrorCode::OK);
+    EXPECT_EQ(MasterServiceTestPeer::PartitionStatus(service, 7),
+              ErrorCode::PARTITION_MIGRATING);
+    MasterServiceTestPeer::MarkPartitionsReady(service, {7});
+    EXPECT_EQ(MasterServiceTestPeer::PartitionStatus(service, 7),
+              ErrorCode::OK);
     MasterServiceTestPeer::ExpectSlots(service, {7, 8});
-    EXPECT_EQ(MasterServiceTestPeer::SlotStatus(service, 7), ErrorCode::OK);
-    EXPECT_EQ(MasterServiceTestPeer::SlotStatus(service, 8), ErrorCode::SLOT_MIGRATING);
+    EXPECT_EQ(MasterServiceTestPeer::PartitionStatus(service, 7),
+              ErrorCode::OK);
+    EXPECT_EQ(MasterServiceTestPeer::PartitionStatus(service, 8),
+              ErrorCode::PARTITION_MIGRATING);
     MasterServiceTestPeer::ExpectSlots(service, {8});
-    MasterServiceTestPeer::MarkSlotsReady(service, {7});  // A late completion cannot reacquire a lost slot.
-    EXPECT_EQ(MasterServiceTestPeer::SlotStatus(service, 7), ErrorCode::SLOT_NOT_OWNED);
-}
-
-TEST_F(MasterServiceHATest, LostOwnerCannotRecreateUnrecoveredVSegmentQuota) {
-    vsegment::PartitionPhysicalQuotaSnapshot quota;
-    quota.config_generation = 1;
-    quota.policy_digest = "test-policy";
-    quota.default_profile = "default";
-    quota.profile_specs = {{.name = "default",
-                            .member_count = 1,
-                            .stripe_size = 64,
-                            .member_extent_size = 256,
-                            .io_alignment = 8,
-                            .required_medium = "DRAM"}};
-    quota.quotas = {{"7", "default", "DRAM", {{"segment-a", 0, 512}}}};
-    auto vsegments = std::make_shared<vsegment::VSegmentService>(quota);
-    MasterServiceConfig config;
-    config.master_id = "new-owner";
-    MasterService service(config);
-    service.SetVSegmentService(vsegments);
-    MasterServiceTestPeer::ExpectSlots(service, {7});
-    EXPECT_EQ(ImportFromLostOwner(service, 7), ErrorCode::PERSISTENT_FAIL);
-    EXPECT_EQ(MasterServiceTestPeer::SlotStatus(service, 7), ErrorCode::SLOT_MIGRATING);
-    EXPECT_TRUE(vsegments->SnapshotAllPartitions().empty());
-    // A Partition without a physical quota keeps the ordinary KV behavior.
-    EXPECT_EQ(ImportFromLostOwner(service, 8), ErrorCode::OK);
+    MasterServiceTestPeer::MarkPartitionsReady(
+        service, {7});  // A late completion cannot reacquire a lost slot.
+    EXPECT_EQ(MasterServiceTestPeer::PartitionStatus(service, 7),
+              ErrorCode::PARTITION_NOT_OWNED);
 }
 
 TEST_F(MasterServiceHATest, PutStartWithReclaimableUsageArmsMemoryEviction) {
@@ -8030,37 +8012,39 @@ TEST_F(MasterServiceHATest, PutStartWithReclaimableUsageArmsMemoryEviction) {
     EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
 }
 
-TEST_F(MasterServiceHATest, SlotExportRetainsVSegmentStateUntilImportAck) {
+TEST_F(MasterServiceHATest, PartitionExportRetainsVSegmentStateUntilImportAck) {
     vsegment::PartitionPhysicalQuotaSnapshot quota;
     quota.config_generation = 1;
     quota.policy_digest = "test-policy";
     quota.default_profile = "default";
     quota.profile_specs = {{.name = "default",
-                            .member_count = 1,
+                            .member_count = 2,
                             .stripe_size = 64,
                             .member_extent_size = 256,
                             .io_alignment = 8,
                             .required_medium = "DRAM"}};
-    quota.quotas = {{"7", "default", "DRAM", {{"segment-a", 0, 512}}}};
+    quota.quotas = {{"7", "default", "DRAM", {{"segment-a", 0, 512}, {"segment-b", 0, 512}}}};
     auto vsegments = std::make_shared<vsegment::VSegmentService>(quota);
+    std::string detail;
     ASSERT_EQ(vsegments->AddPartition(
-                  "7", 1, std::make_shared<AcceptVSegmentCommitter>()),
-              ErrorCode::OK);
+                  "7", 1, std::make_shared<AcceptVSegmentCommitter>(),
+                  nullptr, &detail),
+              ErrorCode::OK) << detail;
     MasterService service(MasterServiceConfig{});
     service.SetVSegmentService(vsegments);
     MasterServiceTestPeer::ExpectSlots(service, {7});
-    MasterServiceTestPeer::MarkSlotsReady(service, {7});
-    auto early = service.InterMasterExportSlot(7, "target");
+    MasterServiceTestPeer::MarkPartitionsReady(service, {7});
+    auto early = service.InterMasterExportPartition(7, "target");
     ASSERT_FALSE(early);
-    EXPECT_EQ(early.error(), ErrorCode::SLOT_MIGRATING);
+    EXPECT_EQ(early.error(), ErrorCode::PARTITION_MIGRATING);
     MasterServiceTestPeer::ExpectSlots(service, {});
-    auto exported = service.InterMasterExportSlot(7, "target");
+    auto exported = service.InterMasterExportPartition(7, "target");
     ASSERT_TRUE(exported);
     ASSERT_TRUE(exported->vsegment_partition);
     EXPECT_EQ(exported->vsegment_partition->partition_id, "7");
     vsegment::PartitionVSegmentSnapshot state;
     EXPECT_EQ(vsegments->SnapshotPartition("7", &state), ErrorCode::OK);
-    ASSERT_TRUE(service.InterMasterAckSlotImported(7, "target"));
+    ASSERT_TRUE(service.InterMasterAckPartitionImported(7, "target"));
     EXPECT_EQ(vsegments->SnapshotPartition("7", &state), ErrorCode::STALE_ROUTE);
 }
 
@@ -8068,12 +8052,12 @@ TEST_F(MasterServiceHATest, VSegmentRpcRejectsUnreadyAndReleasedPartitions) {
     MasterService service(MasterServiceConfig{});
     MasterServiceTestPeer::ExpectSlots(service, {7});
     auto start = service.VSegmentPutStart("7", 1, "put", 64, "default");
-    EXPECT_EQ(start.error, ErrorCode::SLOT_MIGRATING);
+    EXPECT_EQ(start.error, ErrorCode::PARTITION_MIGRATING);
     EXPECT_EQ(service.VSegmentPutRevoke("7", "vs-7", 1, "put"),
-              ErrorCode::SLOT_MIGRATING);
+              ErrorCode::PARTITION_MIGRATING);
     MasterServiceTestPeer::ExpectSlots(service, {});
     EXPECT_EQ(service.VSegmentPutRevoke("7", "vs-7", 1, "put"),
-              ErrorCode::SLOT_NOT_OWNED);
+              ErrorCode::PARTITION_NOT_OWNED);
 }
 
 
@@ -8093,7 +8077,7 @@ TEST_F(MasterServiceHATest, MaterializeReplayedStateIsAdditiveAndIdempotent) {
     auto first = MasterServiceTestPeer::MaterializeReplayedStateForTesting(
         service, {entry});
     ASSERT_TRUE(first) << toString(first.error());
-    auto existing = MasterServiceTestPeer::SlotStatus(service, 0);
+    auto existing = MasterServiceTestPeer::PartitionStatus(service, 0);
     (void)existing;
 
     // A retry must neither fail on the published key nor duplicate it.

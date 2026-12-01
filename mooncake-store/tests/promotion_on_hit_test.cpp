@@ -1009,11 +1009,11 @@ TEST_F(PromotionOnHitTest, QueueLimitRejectsBeyondCap) {
 
     // Find two keys that hash to the same shard. MasterService::
     // getShardIndex is private but the formula is deterministic
-    // (cvm::KeySlot(default_tenant, key) % kNumShards), so we can mirror
-    // it here. kNumShards=1024.
+    // (cvm::KeyToPartitionId(default_tenant, key) % kNumShards), so we
+    // can mirror it here. kNumShards=1024.
     constexpr size_t kNumShardsLocal = 1024;
     auto shard_of = [](const std::string& k) {
-        return cvm::KeySlot(TenantId::Default(), k) % kNumShardsLocal;
+        return cvm::KeyToPartitionId(TenantId::Default(), k) % kNumShardsLocal;
     };
     const std::string k1 = "qlim_first";
     const std::string k2 = "qlim_second";
@@ -1247,7 +1247,7 @@ TEST_F(PromotionOnHitTest, QueueLimitRejectsCrossShard) {
     // independently). With the global counter, only the first goes in.
     constexpr size_t kNumShardsLocal = 1024;
     auto shard_of = [](const std::string& k) {
-        return cvm::KeySlot(TenantId::Default(), k) % kNumShardsLocal;
+        return cvm::KeyToPartitionId(TenantId::Default(), k) % kNumShardsLocal;
     };
     const std::string k1 = "xshard_first";
     std::string k2;

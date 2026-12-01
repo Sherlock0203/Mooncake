@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,18 +19,19 @@
 #endif
 
 #include "cvm/etcd_view_store.h"
+#include "cvm/ha_policy.h"
 
 namespace mooncake {
 namespace cvm {
 
 namespace {
 
-// SlotState 数值 → 稳定字符串（视图 JSON 用，防前端耦合枚举值）。
-const char* SlotStateName(int32_t state) {
-    switch (static_cast<SlotState>(state)) {
-        case SlotState::kStable:
+// PartitionState 数值 → 稳定字符串（视图 JSON 用，防前端耦合枚举值）。
+const char* PartitionStateName(int32_t state) {
+    switch (static_cast<PartitionState>(state)) {
+        case PartitionState::kStable:
             return "kStable";
-        case SlotState::kMigrating:
+        case PartitionState::kMigrating:
             return "kMigrating";
         default:
             return "unknown";
@@ -154,37 +156,50 @@ void CvmHttpServer::InitRoutes() {
             resp.set_status_and_content(status_type::ok, "OK");
         });
 
-    // §16.14.6 观测：槽位组归属视图（G / 每 rank 归属 / 迁移意图）。
-    server_->set_http_handler<GET>(
-        "/ring_slots",
-        [this](coro_http_request& req, coro_http_response& resp) {
-            (void)req;
-            std::string json = GetRingSlotsViewJson();
-            if (json.empty()) {
-                resp.set_status_and_content(
-                    status_type::internal_server_error,
-                    "ring_slots view unavailable (etcd read failed)");
-                return;
-            }
-            resp.add_header("Content-Type", "application/json");
-            resp.set_status_and_content(status_type::ok, json);
-        });
+    const auto partition_assignments = [this](coro_http_request&,
+                                              coro_http_response& resp) {
+        std::string json = GetPartitionAssignmentsJson();
+        if (json.empty()) {
+            resp.set_status_and_content(
+                status_type::internal_server_error,
+                "partition assignments unavailable (etcd read failed)");
+            return;
+        }
+        resp.add_header("Content-Type", "application/json");
+        resp.set_status_and_content(status_type::ok, json);
+    };
+    server_->set_http_handler<GET>("/partitions", partition_assignments);
+    if (!config_.fixed_partitions) {
+        server_->set_http_handler<GET>("/ring_slots", partition_assignments);
+    }
 
     // §16.16.7 管理员 reshard 入口：
-    //   POST /reshard?rank=<0..G-1>&target=<master_id>
+    //   POST /reshard?partition_id=<0..1023>&target=<master_id>
     // 源自动取当前 owner，后续由目标侧 driver 断点续传；幂等重发安全。
     server_->set_http_handler<POST>(
         "/reshard",
         [this](coro_http_request& req, coro_http_response& resp) {
-            uint32_t rank = 0;
-            const auto rank_sv = req.get_query_value("rank");
+            uint32_t partition_id = 0;
+            auto partition_id_arg = req.get_query_value("partition_id");
+            if (!config_.fixed_partitions && partition_id_arg.empty()) {
+                partition_id_arg = req.get_query_value("partition");
+                if (partition_id_arg.empty()) {
+                    partition_id_arg = req.get_query_value("rank");
+                }
+            }
             const auto target_sv = req.get_query_value("target");
             std::string json;
             ErrorCode err = ErrorCode::INVALID_PARAMS;
-            if (ParseUintParam(rank_sv, rank)) {
-                err = TriggerReshard(rank, std::string(target_sv), json);
+            const auto limit = config_.fixed_partitions
+                                   ? kPartitionCount
+                                   : kLegacyHashPartitionCount;
+            if (ParseUintParam(partition_id_arg, partition_id) &&
+                partition_id < limit) {
+                err = TriggerReshard(partition_id, std::string(target_sv), json,
+                                     req.get_query_value("force") == "true");
             } else {
-                json = R"({"status":"error","reason":"invalid or missing rank"})";
+                json =
+                    R"({"status":"error","reason":"invalid or missing partition_id"})";
             }
             resp.add_header("Content-Type", "application/json");
             switch (err) {
@@ -207,6 +222,111 @@ void CvmHttpServer::InitRoutes() {
                         status_type::internal_server_error, json);
                     break;
             }
+        });
+
+    const auto write_status = [](coro_http_response& resp, ErrorCode err) {
+        auto status = status_type::internal_server_error;
+        if (err == ErrorCode::OK)
+            status = status_type::ok;
+        else if (err == ErrorCode::INVALID_PARAMS)
+            status = status_type::bad_request;
+        else if (err == ErrorCode::ETCD_KEY_NOT_EXIST)
+            status = status_type::not_found;
+        else if (err == ErrorCode::ETCD_TRANSACTION_FAIL)
+            status = status_type::conflict;
+        resp.add_header("Content-Type", "application/json");
+        resp.set_status_and_content(
+            status, R"({"status":")" + JsonEscape(toString(err)) + R"("})");
+    };
+    server_->set_http_handler<POST>(
+        "/reshard/batch",
+        [this, write_status](coro_http_request& req, coro_http_response& resp) {
+            const std::string_view body = req.get_body();
+            Json::Value root;
+            Json::CharReaderBuilder builder;
+            std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+            std::string errors;
+            if (body.empty() ||
+                !reader->parse(body.data(), body.data() + body.size(), &root,
+                               &errors) ||
+                !root.isArray() || root.empty() || root.size() > 1024) {
+                return write_status(resp, ErrorCode::INVALID_PARAMS);
+            }
+            std::vector<PinnedPartition> requests;
+            for (const auto& item : root) {
+                if (!item.isObject()) {
+                    return write_status(resp, ErrorCode::INVALID_PARAMS);
+                }
+                const auto& id = item[config_.fixed_partitions ||
+                                              item.isMember("partition_id")
+                                          ? "partition_id"
+                                          : "partition"];
+                if (!id.isUInt() || !item["target"].isString() ||
+                    (item.isMember("force") && !item["force"].isBool())) {
+                    return write_status(resp, ErrorCode::INVALID_PARAMS);
+                }
+                requests.push_back({id.asUInt(), item["target"].asString(),
+                                    item["force"].asBool()});
+            }
+            write_status(resp, QueueMigrations(requests, false));
+        });
+
+    server_->set_http_handler<POST>(
+        "/rebalance",
+        [this, write_status](coro_http_request& req, coro_http_response& resp) {
+            if (req.get_query_value("dry_run") == "true") {
+                const auto preview = config_.preview_rebalance
+                                         ? config_.preview_rebalance()
+                                         : RebalancePreview{"unavailable", {}};
+                Json::Value result(Json::arrayValue);
+                if (preview.move) {
+                    Json::Value entry;
+                    entry["partition_id"] =
+                        Json::UInt(preview.move->partition_id);
+                    entry["source"] = preview.move->donor_id;
+                    entry["target"] = preview.move->receiver_id;
+                    result.append(entry);
+                }
+                Json::StreamWriterBuilder builder;
+                builder["indentation"] = "";
+                resp.add_header("Content-Type", "application/json");
+                resp.add_header("X-Mooncake-Rebalance-Status", preview.status);
+                resp.set_status_and_content(status_type::ok,
+                                            Json::writeString(builder, result));
+                return;
+            }
+            write_status(resp, UpdateControl([](RebalanceControl& control) {
+                             ++control.request_seq;
+                             return ErrorCode::OK;
+                         }));
+        });
+    for (const bool paused : {true, false}) {
+        server_->set_http_handler<POST>(
+            paused ? "/rebalance/pause" : "/rebalance/resume",
+            [this, write_status, paused](coro_http_request&,
+                                         coro_http_response& resp) {
+                write_status(resp,
+                             UpdateControl([&](RebalanceControl& control) {
+                                 control.paused = paused;
+                                 return ErrorCode::OK;
+                             }));
+            });
+    }
+    server_->set_http_handler<POST>(
+        "/partition/:pid/pin",
+        [this, write_status](coro_http_request& req, coro_http_response& resp) {
+            uint32_t partition_id = 0;
+            const auto pid = req.params_.find("pid");
+            if (pid == req.params_.end() ||
+                !ParseUintParam(pid->second, partition_id)) {
+                return write_status(resp, ErrorCode::INVALID_PARAMS);
+            }
+            write_status(resp,
+                         QueueMigrations(
+                             {{partition_id,
+                               std::string(req.get_query_value("target")),
+                               req.get_query_value("force") == "true"}},
+                             true));
         });
 
     // 管理员在线规划并发布 vsegment 配额（等价 planner CLI 的自动发现 +
@@ -405,30 +525,33 @@ std::string CvmHttpServer::GetSegmentViewJson() const {
     return Json::writeString(builder, root);
 }
 
-std::string CvmHttpServer::GetRingSlotsViewJson() const {
-    // §16.14.6 观测视图：G + 存活成员 + 每 rank 归属（primary/standbys/
+std::string CvmHttpServer::GetPartitionAssignmentsJson() const {
+    // §16.14.6 观测视图：G + 存活成员 + 每 partition 归属（primary/standbys/
     // state/epoch）+ 进行中的迁移意图。全部只读 etcd，可打向任意 master。
-    RingMeta meta;
+    PartitionLayout meta;
     ViewVersionId version = 0;
     ErrorCode err = EtcdViewStore::LoadClusterMeta(
         config_.cluster_namespace, meta, version);
-    if (err != ErrorCode::OK) {
-        LOG(WARNING) << "CvmHttpServer load cluster meta failed: " << err;
+    if (err != ErrorCode::OK ||
+        meta.fixed_partitions() != config_.fixed_partitions) {
+        LOG(WARNING)
+            << "CvmHttpServer could not read the configured partition layout: "
+            << err;
         return "";
     }
 
-    std::vector<RingSlotAssign> assigns;
-    if (EtcdViewStore::LoadAllRingSlotAssigns(config_.cluster_namespace,
-                                              assigns,
-                                              version) != ErrorCode::OK) {
+    std::vector<PartitionAssign> assigns;
+    if (EtcdViewStore::LoadAllPartitionAssigns(
+            config_.cluster_namespace, assigns, version,
+            config_.fixed_partitions) != ErrorCode::OK) {
         LOG(WARNING) << "CvmHttpServer load ring slots failed";
         return "";
     }
 
     std::vector<ReshardIntent> intents;
-    if (EtcdViewStore::LoadAllReshardIntents(config_.cluster_namespace,
-                                              intents,
-                                              version) != ErrorCode::OK) {
+    if (EtcdViewStore::LoadAllReshardIntents(
+            config_.cluster_namespace, intents, version,
+            config_.fixed_partitions) != ErrorCode::OK) {
         LOG(WARNING) << "CvmHttpServer load reshard intents failed";
         return "";
     }
@@ -441,13 +564,15 @@ std::string CvmHttpServer::GetRingSlotsViewJson() const {
     }
 
     Json::Value root(Json::objectValue);
-    root["slot_group_count"] =
-        static_cast<Json::Value::UInt>(meta.slot_group_count);
-    root["submaster_count"] =
-        static_cast<Json::Value::UInt>(meta.submaster_count);
-    root["slot_count"] = static_cast<Json::Value::UInt>(meta.slot_count);
-    // 与 CvmController::HasCachedRingSlotAssigns 同语义：存在归属记录 =
-    // 模型启用；false = 旧集群灰度回退中（ranks 为空数组）。
+    root["schema_version"] = Json::UInt(meta.schema_version);
+    root["partition_count"] = Json::UInt(meta.assignment_count());
+    if (!config_.fixed_partitions) {
+        root["slot_group_count"] = Json::UInt(meta.legacy_rank_count);
+        root["submaster_count"] = Json::UInt(meta.legacy_primary_count);
+        root["slot_count"] = Json::UInt(meta.legacy_hash_partition_count);
+    }
+    // 与 CvmController::HasCachedPartitionAssigns 同语义：存在归属记录 =
+    // 模型启用；false = 旧集群灰度回退中（partitions 为空数组）。
     root["model_active"] = !assigns.empty();
 
     Json::Value masters_arr(Json::arrayValue);
@@ -459,28 +584,68 @@ std::string CvmHttpServer::GetRingSlotsViewJson() const {
         masters_arr.append(entry);
     }
     root["masters"] = masters_arr;
+    RebalanceControl control;
+    std::string control_raw;
+    const auto control_err = EtcdViewStore::LoadRebalanceControl(
+        config_.cluster_namespace, control, control_raw,
+        config_.fixed_partitions);
+    if (control_err != ErrorCode::OK &&
+        control_err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+        return "";
+    }
+    root["rebalance_paused"] = control.paused;
+    root["queued_migrations"] = Json::UInt64(control.manual_queue.size());
 
-    Json::Value ranks_arr(Json::arrayValue);
+    Json::Value assignment_entries(Json::arrayValue);
     for (const auto& a : assigns) {
         Json::Value entry(Json::objectValue);
-        entry["rank"] = static_cast<Json::Value::UInt>(a.rank);
+        entry["partition_id"] = Json::UInt(a.partition_id);
+        if (!config_.fixed_partitions)
+            entry["rank"] = Json::UInt(a.partition_id);
         entry["primary"] = a.primary_id;
         Json::Value standbys(Json::arrayValue);
         for (const auto& sid : a.standby_ids) {
             standbys.append(sid);
         }
         entry["standbys"] = standbys;
-        entry["state"] = SlotStateName(a.state);
+        entry["state"] = PartitionStateName(a.state);
         entry["migrating_to"] = a.migrating_to_id;
-        entry["epoch"] = static_cast<Json::Value::UInt64>(a.epoch);
-        ranks_arr.append(entry);
+        entry["epoch"] = Json::UInt64(a.epoch);
+        entry["cold_epoch"] = Json::UInt64(a.cold_epoch);
+        entry["assignment_revision"] = Json::Int64(a.mod_revision);
+        if (!a.recovery_source_id.empty()) {
+            entry["recovery_source"] = a.recovery_source_id;
+        }
+        const auto pin = std::find_if(
+            control.pinned.begin(), control.pinned.end(),
+            [&](const auto& p) { return p.partition_id == a.partition_id; });
+        entry["pinned"] = pin != control.pinned.end();
+        if (pin != control.pinned.end()) {
+            entry["pinned_target"] = pin->target_id;
+        }
+        const auto intent = std::find_if(
+            intents.begin(), intents.end(),
+            [&](const auto& i) { return i.partition_id == a.partition_id; });
+        if (intent != intents.end()) {
+            entry["migration_target"] = intent->target_primary_id;
+            entry["migration_progress"] =
+                a.state == static_cast<int32_t>(PartitionState::kStable)
+                    ? "queued"
+                : a.primary_id == intent->target_primary_id ? "installing"
+                                                            : "catching_up";
+        } else if (a.state ==
+                   static_cast<int32_t>(PartitionState::kMigrating)) {
+            entry["migration_progress"] = "recovering";
+        }
+        assignment_entries.append(entry);
     }
-    root["ranks"] = ranks_arr;
+    root["partitions"] = assignment_entries;
+    if (!config_.fixed_partitions) root["ranks"] = assignment_entries;
 
     Json::Value intents_arr(Json::arrayValue);
     for (const auto& i : intents) {
         Json::Value entry(Json::objectValue);
-        entry["rank"] = static_cast<Json::Value::UInt>(i.rank);
+        entry["partition_id"] = Json::UInt(i.partition_id);
         entry["source_primary_id"] = i.source_primary_id;
         entry["target_primary_id"] = i.target_primary_id;
         intents_arr.append(entry);
@@ -492,151 +657,106 @@ std::string CvmHttpServer::GetRingSlotsViewJson() const {
     return Json::writeString(builder, root);
 }
 
-ErrorCode CvmHttpServer::TriggerReshard(uint32_t rank,
-                                       const std::string& target_master_id,
-                                       std::string& out_json) {
-    // §16.16.7 管理员 reshard 入口。只做「写 intent + CAS kMigrating」
-    // 两个动作（源不动、数据不动），后续阶段由目标侧 driver 断点续传——
-    // 管理员入口不感知迁移进度，天然幂等可重发。
-    out_json.clear();
-    if (target_master_id.empty()) {
-        out_json = R"({"status":"error","reason":"missing target"})";
-        return ErrorCode::INVALID_PARAMS;
+ErrorCode CvmHttpServer::UpdateControl(
+    const std::function<ErrorCode(RebalanceControl&)>& update) {
+    const auto& ns = config_.cluster_namespace;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        RebalanceControl control;
+        std::string raw;
+        const auto load = EtcdViewStore::LoadRebalanceControl(
+            ns, control, raw, config_.fixed_partitions);
+        if (load != ErrorCode::OK && load != ErrorCode::ETCD_KEY_NOT_EXIST) {
+            return load;
+        }
+        const auto validation = update(control);
+        if (validation != ErrorCode::OK) {
+            return validation;
+        }
+        const auto result = EtcdViewStore::CASRebalanceControl(
+            ns, control, raw, load == ErrorCode::ETCD_KEY_NOT_EXIST, nullptr,
+            config_.fixed_partitions);
+        if (result != ErrorCode::ETCD_TRANSACTION_FAIL) {
+            return result;
+        }
     }
+    return ErrorCode::ETCD_TRANSACTION_FAIL;
+}
 
-    RingMeta meta;
-    ViewVersionId version = 0;
-    ErrorCode err = EtcdViewStore::LoadClusterMeta(
-        config_.cluster_namespace, meta, version);
+ErrorCode CvmHttpServer::QueueMigrations(
+    const std::vector<PinnedPartition>& requests, bool pin) {
+    const auto& ns = config_.cluster_namespace;
+    std::vector<MasterRegistration> members;
+    ViewVersionId revision = 0;
+    auto err = EtcdViewStore::LoadAllMasters(ns, members, revision);
     if (err != ErrorCode::OK) {
-        out_json = R"({"status":"error","reason":"etcd unavailable"})";
         return err;
     }
-    if (meta.slot_group_count == 0 || rank >= meta.slot_group_count) {
-        out_json = R"({"status":"error","reason":"rank out of range"})";
-        return ErrorCode::INVALID_PARAMS;
+    std::vector<PinnedPartition> pending;
+    std::set<uint32_t> seen;
+    for (const auto& request : requests) {
+        if (request.partition_id >= (config_.fixed_partitions
+                                         ? kPartitionCount
+                                         : kLegacyHashPartitionCount) ||
+            !seen.insert(request.partition_id).second ||
+            !IsMemberAlive(members, request.target_id)) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        PartitionAssign current;
+        err = EtcdViewStore::LoadPartitionAssign(ns, request.partition_id,
+                                                 current, revision,
+                                                 config_.fixed_partitions);
+        if (err != ErrorCode::OK) {
+            return err;
+        }
+        if (current.primary_id != request.target_id) {
+            pending.push_back(request);
+        }
     }
-
-    RingSlotAssign assign;
-    err = EtcdViewStore::LoadRingSlotAssign(config_.cluster_namespace, rank,
-                                            assign, version);
-    if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
-        out_json = R"({"status":"error","reason":"rank not assigned"})";
-        return ErrorCode::ETCD_KEY_NOT_EXIST;
-    }
-    if (err != ErrorCode::OK) {
-        out_json = R"({"status":"error","reason":"etcd unavailable"})";
-        return err;
-    }
-
-    if (assign.primary_id == target_master_id) {
-        // 目标已是 owner：幂等完成态（残留 intent 由目标 driver 自愈清理）。
-        out_json =
-            R"({"status":"ok","reason":"target already owns this rank"})";
+    if (pending.empty() && !pin) {
         return ErrorCode::OK;
     }
-    if (static_cast<SlotState>(assign.state) == SlotState::kMigrating) {
-        if (assign.migrating_to_id == target_master_id) {
-            // 同一迁移已在进行：幂等成功。
-            out_json = R"({"status":"ok","reason":"migration in progress"})";
-            return ErrorCode::OK;
-        }
-        out_json = R"({"status":"error","reason":"another migration in)"
-                   R"( progress on this rank"})";
-        return ErrorCode::ETCD_TRANSACTION_FAIL;
-    }
-
-    // 成员校验：target 与源都必须存活（源死亡属故障恢复路径，不归管理员
-    // reshard 处理，避免与晋升/接管竞争）。
-    std::vector<MasterRegistration> masters;
-    if (EtcdViewStore::LoadAllMasters(config_.cluster_namespace, masters,
-                                      version) != ErrorCode::OK) {
-        out_json = R"({"status":"error","reason":"etcd unavailable"})";
-        return ErrorCode::RPC_FAIL;
-    }
-    const auto is_alive = [&masters](const std::string& id) {
-        return std::any_of(masters.begin(), masters.end(),
-                           [&](const MasterRegistration& m) {
-                               return m.master_id == id;
-                           });
-    };
-    if (!is_alive(target_master_id)) {
-        out_json = R"({"status":"error","reason":"target not a live)"
-                   R"( master"})";
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (!is_alive(assign.primary_id)) {
-        // 自定义定界符 R"j(...)j"：reason 文本含 "(...)"，其 `)"` 与默认
-        // raw string 终结符冲突（默认定界符无法表达，GCC 报 missing
-        // terminating " character）。
-        out_json =
-            R"j({"status":"error","reason":"source primary not alive (handled by recovery paths)"})j";
-        return ErrorCode::INVALID_PARAMS;
-    }
-
-    // 写意图（源取当前 owner）。已存在：同 (rank, source, target) 视为重发
-    // （断点续传），否则拒绝。
-    ReshardIntent intent;
-    intent.rank = rank;
-    intent.source_primary_id = assign.primary_id;
-    intent.target_primary_id = target_master_id;
-    err = EtcdViewStore::CreateReshardIntent(config_.cluster_namespace, intent);
-    if (err == ErrorCode::ETCD_TRANSACTION_FAIL) {
-        bool confirmed = false;
-        std::vector<ReshardIntent> existing;
-        if (EtcdViewStore::LoadAllReshardIntents(config_.cluster_namespace,
-                                                 existing,
-                                                 version) == ErrorCode::OK) {
-            for (const auto& i : existing) {
-                if (i.rank != rank) {
-                    continue;
-                }
-                if (i.source_primary_id == intent.source_primary_id &&
-                    i.target_primary_id == target_master_id) {
-                    confirmed = true;  // 重发，继续
-                }
-                break;
-            }
-        }
-        if (!confirmed) {
-            // 冲突意图被并发删除（极窄竞态）→ 重写一次；仍失败即真冲突。
-            err = EtcdViewStore::CreateReshardIntent(config_.cluster_namespace,
-                                                     intent);
-            if (err != ErrorCode::OK) {
-                out_json = R"({"status":"error","reason":"conflicting)"
-                           R"( intent exists"})";
+    return UpdateControl([&](RebalanceControl& control) {
+        for (const auto& request : pending) {
+            const auto existing =
+                std::find_if(control.manual_queue.begin(),
+                             control.manual_queue.end(), [&](const auto& r) {
+                                 return r.partition_id == request.partition_id;
+                             });
+            if (existing == control.manual_queue.end()) {
+                control.manual_queue.push_back(request);
+            } else if (existing->target_id != request.target_id) {
                 return ErrorCode::ETCD_TRANSACTION_FAIL;
+            } else {
+                existing->force = existing->force || request.force;
+            }
+            for (auto& pinned : control.pinned) {
+                if (pinned.partition_id == request.partition_id) {
+                    pinned.target_id = request.target_id;
+                }
             }
         }
-    } else if (err != ErrorCode::OK) {
-        out_json = R"({"status":"error","reason":"etcd unavailable"})";
-        return err;
-    }
+        if (control.manual_queue.size() > 1024) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        if (pin) {
+            std::erase_if(control.pinned, [&](const auto& current) {
+                return current.partition_id == requests.front().partition_id;
+            });
+            control.pinned.push_back(requests.front());
+        }
+        return ErrorCode::OK;
+    });
+}
 
-    // CAS kMigrating（源 primary 不动，migrating_to=target）：源 watch 即时
-    // 冻结该段写，读继续由源服务；目标 ComputeDesiredRole 认 migrating_to
-    // 后进入 serve 阶段拉起 driver 续传。
-    RingSlotAssign out_assign;
-    err = EtcdViewStore::AdoptRankViaCAS(
-        config_.cluster_namespace, rank, assign.epoch, assign.primary_id,
-        SlotState::kMigrating, target_master_id, out_assign, nullptr,
-        "admin reshard", assign.primary_id, /*success_as_warning=*/false,
-        /*clear_intent=*/false);
-    if (err != ErrorCode::OK) {
-        // 回滚本机刚写的意图（幂等删除）；并发改判（STALE）返回冲突。
-        (void)EtcdViewStore::DeleteReshardIntent(config_.cluster_namespace,
-                                                  rank);
-        out_json = err == ErrorCode::STALE_ROUTE
-                       ? R"({"status":"error","reason":"concurrent)"
-                         R"( modification, retry"})"
-                       : R"({"status":"error","reason":"etcd unavailable"})";
-        return err == ErrorCode::STALE_ROUTE ? ErrorCode::STALE_ROUTE : err;
-    }
-
-    out_json = R"({"status":"accepted","rank":)" + std::to_string(rank) +
-               R"(,"source":")" + assign.primary_id + R"(","target":")" +
-               target_master_id + R"("})";
-    return ErrorCode::OK;
+ErrorCode CvmHttpServer::TriggerReshard(uint32_t partition_id,
+                                        const std::string& target_master_id,
+                                        std::string& out_json, bool force) {
+    const auto err =
+        QueueMigrations({{partition_id, target_master_id, force}}, false);
+    out_json = R"({"status":")" +
+               JsonEscape(err == ErrorCode::OK ? "accepted" : toString(err)) +
+               R"("})";
+    return err;
 }
 
 ErrorCode CvmHttpServer::TriggerVSegmentQuota(

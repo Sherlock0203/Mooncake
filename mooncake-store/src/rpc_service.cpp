@@ -1,5 +1,6 @@
 #include "rpc_service.h"
 
+#include <charconv>
 #include <cstddef>
 #include <functional>
 #include <iomanip>
@@ -13,6 +14,15 @@
 #include "ha_metric_manager.h"
 #include "common/byte_size.h"
 #include "common/scoped_vlog_timer.h"
+#include "cvm/etcd_view_store.h"
+#include "ha/kv/etcd_ha_kv_backend.h"
+#include "ha/oplog/oplog_batch_storage.h"
+#include "ha/oplog/oplog_batch_types.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_gc.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
+#include "ha/snapshot/object/peer_snapshot_object_store.h"
 #include "master_admin_service.h"
 #include "master_metric_manager.h"
 #include "master_service.h"
@@ -2411,10 +2421,12 @@ tl::expected<bool, ErrorCode> WrappedMasterService::TrySelfRecoverFromOpLog() {
     return master_service_.TrySelfRecoverFromOpLog();
 }
 
-ErrorCode WrappedMasterService::AdoptMaterializeFromDeadOwner(
-    const std::string& source_id, bool& stream_present) {
-    return master_service_.AdoptMaterializeFromDeadOwner(source_id,
-                                                         stream_present);
+ErrorCode WrappedMasterService::MaterializeCvmPartition(
+    uint32_t partition_id, uint64_t epoch,
+    const std::vector<StandbyObjectEntry>& objects,
+    const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments) {
+    return master_service_.MaterializeCvmPartition(partition_id, epoch, objects,
+                                                   vsegments);
 }
 
 void WrappedMasterService::SetCvmLeaseId(EtcdLeaseId lease_id) {
@@ -2431,12 +2443,12 @@ void WrappedMasterService::SetVSegmentAutoPlanPolicy(
     master_service_.SetVSegmentAutoPlanPolicy(policy);
 }
 
-ErrorCode WrappedMasterService::StartSlotOwnerHeartbeat() {
-    return master_service_.StartSlotOwnerHeartbeat();
+ErrorCode WrappedMasterService::StartPartitionOwnerHeartbeat() {
+    return master_service_.StartPartitionOwnerHeartbeat();
 }
 
-void WrappedMasterService::StopSlotOwnerHeartbeat() {
-    master_service_.StopSlotOwnerHeartbeat();
+void WrappedMasterService::StopPartitionOwnerHeartbeat() {
+    master_service_.StopPartitionOwnerHeartbeat();
 }
 
 ErrorCode WrappedMasterService::StartInterMasterRpc() {
@@ -2447,8 +2459,8 @@ void WrappedMasterService::StopInterMasterRpc() {
     master_service_.StopInterMasterRpc();
 }
 
-uint32_t WrappedMasterService::GetOwnedSlotCount() const {
-    return master_service_.GetOwnedSlotCount();
+uint32_t WrappedMasterService::GetOwnedPartitionCount() const {
+    return master_service_.GetOwnedPartitionCount();
 }
 
 // Keep the implementation and its forwarding wrapper in the same
@@ -2513,6 +2525,15 @@ std::string WrappedMasterService::GetVSegmentStorageLogLine() const {
     return master_service_.GetVSegmentStorageLogLine();
 }
 
+tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterEtcdOutage(
+    const std::string& cluster, const std::string& master_id) {
+    if (cluster != master_service_.cluster_id() ||
+        master_id != master_service_.master_id()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return master_service_.IsCvmEtcdUnavailable();
+}
+
 tl::expected<InterMasterHandshakeResponse, ErrorCode>
 WrappedMasterService::InterMasterHandshake() {
     return execute_rpc(
@@ -2521,7 +2542,8 @@ WrappedMasterService::InterMasterHandshake() {
             InterMasterHandshakeResponse resp;
             resp.master_id = master_service_.master_id();
             resp.lease_id = master_service_.cvm_lease_id();
-            resp.owned_slot_count = master_service_.GetOwnedSlotCount();
+            resp.owned_partition_count =
+                master_service_.GetOwnedPartitionCount();
             resp.version = GetMooncakeStoreVersion();
             return resp;
         },
@@ -2531,17 +2553,176 @@ WrappedMasterService::InterMasterHandshake() {
         [] {}, [] {});
 }
 
+namespace {
+
+bool IsPartitionSnapshotArtifact(const std::string& root, const std::string& key) {
+    const auto prefix = root + '/';
+    if (root.empty() || !key.starts_with(prefix) || key.size() > 512) return false;
+    const std::string_view relative(key.data() + prefix.size(), key.size() - prefix.size());
+    const auto separator = relative.find('/');
+    if (separator == std::string_view::npos) return false;
+    const auto snapshot = relative.substr(0, separator);
+    const auto artifact = relative.substr(separator + 1);
+    if (ha::BuildBatchOpLogSnapshotArtifactPrefix(root, snapshot).empty()) return false;
+    if (artifact == "descriptor.json" || artifact == "manifest.json" ||
+        artifact == "segments.bin" || artifact == "vsegment_partitions.bin" ||
+        artifact == "weight_metadata.bin" || artifact == "object_storage.bin") return true;
+    if (!artifact.starts_with("objects/") || !artifact.ends_with(".bin")) return false;
+    const auto index = artifact.substr(8, artifact.size() - 12);
+    uint64_t number = 0;
+    const auto end = index.data() + index.size();
+    const auto result = std::from_chars(index.data(), end, number);
+    return result.ec == std::errc{} && result.ptr == end &&
+           key == ha::BuildBatchOpLogSnapshotObjectChunkKey(root, snapshot, number);
+}
+
+}  // namespace
+
+PartitionSnapshotRpcService WrappedMasterService::PartitionSnapshots() {
+    return {master_service_.cluster_id(), master_service_.master_id(),
+            dynamic_cast<LocalFileSnapshotObjectStore*>(
+                master_service_.partition_snapshot_store())};
+}
+
+tl::expected<SnapshotObjectSlice, ErrorCode>
+WrappedMasterService::InterMasterReadPartitionSnapshot(
+    const std::string& cluster, uint32_t partition, const std::string& key,
+    uint64_t offset, uint64_t length) {
+    return PartitionSnapshots().Read(cluster, partition, key, offset, length);
+}
+
+tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterRetainPartitionSnapshots(
+    const std::string& cluster, uint32_t partition, const std::string& source,
+    const std::string& token, const std::string& latest, const std::string& fallback) {
+    return PartitionSnapshots().Retain(cluster, partition, source, token, latest, fallback);
+}
+
+tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterStagePartitionSnapshot(
+    const std::string& cluster, uint32_t partition, const std::string& source,
+    const std::string& token, const std::string& candidate) {
+    return PartitionSnapshots().Stage(cluster, partition, source, token, candidate);
+}
+
+tl::expected<SnapshotObjectSlice, ErrorCode> PartitionSnapshotRpcService::Read(
+    const std::string& cluster, uint32_t partition, const std::string& key,
+    uint64_t offset, uint64_t length) {
+    if (cluster != cluster_id_ || partition >= cvm::kPartitionCount ||
+        length > kSnapshotPeerReadBytes ||
+        !IsPartitionSnapshotArtifact(ha::BuildBatchOpLogSnapshotRoot(
+            cluster, PartitionOpLogSourceId(partition)), key)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (!store_) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    auto read = store_->ReadSlice(key, offset, length);
+    if (!read) {
+        return tl::make_unexpected(store_->IsNotFoundError(read.error())
+            ? ErrorCode::OBJECT_NOT_FOUND : ErrorCode::INTERNAL_ERROR);
+    }
+    return std::move(*read);
+}
+
+tl::expected<bool, ErrorCode> PartitionSnapshotRpcService::Retain(
+    const std::string& cluster, uint32_t partition, const std::string& source,
+    const std::string& token, const std::string& latest, const std::string& fallback) {
+    return CopyPartitionSnapshots(cluster, partition, source, token, latest,
+                                  fallback, /*staging=*/false);
+}
+
+tl::expected<bool, ErrorCode> PartitionSnapshotRpcService::Stage(
+    const std::string& cluster, uint32_t partition, const std::string& source,
+    const std::string& token, const std::string& candidate) {
+    return CopyPartitionSnapshots(cluster, partition, source, token, candidate,
+                                  {}, /*staging=*/true);
+}
+
+tl::expected<bool, ErrorCode> PartitionSnapshotRpcService::CopyPartitionSnapshots(
+    const std::string& cluster, uint32_t partition, const std::string& source,
+    const std::string& token, const std::string& latest,
+    const std::string& fallback, bool staging) {
+    if (cluster != cluster_id_ || partition >= cvm::kPartitionCount ||
+        source.empty() || token.empty() || source == master_id_ || !store_) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto stream = PartitionOpLogSourceId(partition);
+    const auto lock = ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster, stream);
+    const auto root = ha::BuildBatchOpLogSnapshotRoot(cluster, stream);
+    EtcdHaKvBackend backend;
+    const auto lease_held = [&] {
+        std::string current;
+        return backend.Get(lock, current) == ErrorCode::OK && current == token;
+    };
+    const auto current_pointer = [&](const auto& key, const auto& expected) {
+        std::string current;
+        const auto error = backend.Get(key, current);
+        return expected.empty() ? error == ErrorCode::ETCD_KEY_NOT_EXIST
+                                : error == ErrorCode::OK && current == expected;
+    };
+    if (!lease_held() || latest.empty()) {
+        return tl::make_unexpected(ErrorCode::ETCD_TRANSACTION_FAIL);
+    }
+    if (staging) {
+        const auto candidate = ha::DecodeBatchOpLogSnapshotDescriptor(latest);
+        if (!candidate || candidate->snapshot_id !=
+                std::to_string(candidate->last_included_batch_id) + "-" + token) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        uint64_t floor = 0;
+        const auto error = OpLogBatchStorage(cluster, backend, stream).ReadCompactionFloor(floor);
+        if (error != ErrorCode::OK) return tl::make_unexpected(error);
+        if (floor == 0 || candidate->last_included_batch_id < floor) {
+            return tl::make_unexpected(ErrorCode::ETCD_TRANSACTION_FAIL);
+        }
+    } else if (!current_pointer(ha::BuildBatchOpLogSnapshotLatestKey(cluster, stream), latest) ||
+               !current_pointer(ha::BuildBatchOpLogSnapshotFallbackKey(cluster, stream), fallback)) {
+        return tl::make_unexpected(ErrorCode::ETCD_TRANSACTION_FAIL);
+    }
+    cvm::InterMasterRpcClient rpc;
+    std::vector<cvm::MasterRegistration> members;
+    ViewVersionId revision = 0;
+    const auto error = cvm::EtcdViewStore::LoadAllMasters(cluster, members, revision);
+    if (error != ErrorCode::OK) return tl::make_unexpected(error);
+    rpc.UpdateMembers(members);
+    if (!rpc.ResolveAddress(source)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    PeerSnapshotObjectStore peer(rpc, source, cluster, partition);
+    const auto cancelled = [&] { return !lease_held(); };
+    const auto retain = [&](const auto& pointer) {
+        return pointer.empty() || RetainBatchOpLogSnapshot(*store_, *store_, root, pointer, cancelled) ||
+               RetainBatchOpLogSnapshot(peer, *store_, root, pointer, cancelled);
+    };
+    if (!retain(latest) || !retain(fallback) || cancelled()) {
+        return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    }
+    if (!staging) {
+        BatchOpLogSnapshotGc gc(backend, *store_, cluster, root, stream);
+        (void)gc.RunWhileLeaseHeld(latest, fallback.empty() ? std::nullopt : std::optional(fallback),
+                                  lease_held);
+    }
+    return true;
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 WrappedMasterService::InterMasterAllocateReplicas(
     const std::string& tenant_id, const std::string& key, uint64_t slice_length,
     uint64_t replica_num, const std::vector<std::string>& preferred_segments,
     uint64_t allocation_token) {
+    return InterMasterAllocateReplicasForEpoch(tenant_id, key, slice_length,
+                                               replica_num, preferred_segments,
+                                               allocation_token, 0);
+}
+
+tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
+WrappedMasterService::InterMasterAllocateReplicasForEpoch(
+    const std::string& tenant_id, const std::string& key, uint64_t slice_length,
+    uint64_t replica_num, const std::vector<std::string>& preferred_segments,
+    uint64_t allocation_token, uint64_t owner_epoch) {
     return execute_rpc(
         "InterMasterAllocateReplicas",
         [&] {
             return master_service_.InterMasterAllocateReplicas(
                 tenant_id, key, slice_length, replica_num, preferred_segments,
-                allocation_token);
+                allocation_token, owner_epoch);
         },
         [&](auto& timer) {
             timer.LogRequest("key=", key, ", slice_length=", slice_length,
@@ -2639,67 +2820,68 @@ WrappedMasterService::InterMasterUpsertStart(
         [] {}, [] {});
 }
 
-tl::expected<SlotMetadataExport, ErrorCode>
+tl::expected<PartitionMetadataExport, ErrorCode>
 WrappedMasterService::InterMasterExportSlot(
-    uint16_t slot, const std::string& requester_master_id) {
+    uint16_t partition_id, const std::string& requester_master_id) {
     return execute_rpc(
         "InterMasterExportSlot",
         [&] {
-            return master_service_.InterMasterExportSlot(
-                slot, requester_master_id);
+            return master_service_.InterMasterExportPartition(
+                partition_id, requester_master_id);
         },
         [&](auto& timer) {
-            timer.LogRequest("slot=", slot,
+            timer.LogRequest("partition_id=", partition_id,
                              ", requester=", requester_master_id);
         },
         [] {}, [] {});
 }
 
-tl::expected<bool, ErrorCode>
-WrappedMasterService::InterMasterAckSlotImported(
-    uint16_t slot, const std::string& importer_master_id) {
+tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterAckSlotImported(
+    uint16_t partition_id, const std::string& importer_master_id) {
     return execute_rpc(
         "InterMasterAckSlotImported",
         [&] {
-            return master_service_.InterMasterAckSlotImported(
-                slot, importer_master_id);
+            return master_service_.InterMasterAckPartitionImported(
+                partition_id, importer_master_id);
         },
         [&](auto& timer) {
-            timer.LogRequest("slot=", slot,
+            timer.LogRequest("partition_id=", partition_id,
                              ", importer=", importer_master_id);
         },
         [] {}, [] {});
 }
 
-tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
+tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
 WrappedMasterService::InterMasterExportSlotBatch(
-    uint16_t first_slot, uint16_t last_slot,
+    uint16_t first_partition_id, uint16_t last_partition_id,
     const std::string& requester_master_id) {
     return execute_rpc(
         "InterMasterExportSlotBatch",
         [&] {
-            return master_service_.InterMasterExportSlotBatch(
-                first_slot, last_slot, requester_master_id);
+            return master_service_.InterMasterExportPartitionBatch(
+                first_partition_id, last_partition_id, requester_master_id);
         },
         [&](auto& timer) {
-            timer.LogRequest("range=[", first_slot, ",", last_slot,
+            timer.LogRequest("range=[", first_partition_id, ",",
+                             last_partition_id,
                              "], requester=", requester_master_id);
         },
         [] {}, [] {});
 }
 
-tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
+tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
 WrappedMasterService::InterMasterExportSlotBatchGated(
-    uint16_t first_slot, uint16_t last_slot,
+    uint16_t first_partition_id, uint16_t last_partition_id,
     const std::string& requester_master_id) {
     return execute_rpc(
         "InterMasterExportSlotBatchGated",
         [&] {
-            return master_service_.InterMasterExportSlotBatchGated(
-                first_slot, last_slot, requester_master_id);
+            return master_service_.InterMasterExportPartitionBatchGated(
+                first_partition_id, last_partition_id, requester_master_id);
         },
         [&](auto& timer) {
-            timer.LogRequest("range=[", first_slot, ",", last_slot,
+            timer.LogRequest("range=[", first_partition_id, ",",
+                             last_partition_id,
                              "], requester=", requester_master_id);
         },
         [] {}, [] {});
@@ -2707,16 +2889,17 @@ WrappedMasterService::InterMasterExportSlotBatchGated(
 
 tl::expected<bool, ErrorCode>
 WrappedMasterService::InterMasterAckSlotRangeImported(
-    uint16_t first_slot, uint16_t last_slot,
+    uint16_t first_partition_id, uint16_t last_partition_id,
     const std::string& importer_master_id) {
     return execute_rpc(
         "InterMasterAckSlotRangeImported",
         [&] {
-            return master_service_.InterMasterAckSlotRangeImported(
-                first_slot, last_slot, importer_master_id);
+            return master_service_.InterMasterAckPartitionRangeImported(
+                first_partition_id, last_partition_id, importer_master_id);
         },
         [&](auto& timer) {
-            timer.LogRequest("range=[", first_slot, ",", last_slot,
+            timer.LogRequest("range=[", first_partition_id, ",",
+                             last_partition_id,
                              "], importer=", importer_master_id);
         },
         [] {}, [] {});
@@ -2753,6 +2936,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::InterMasterAckSlotImported,
         &WrappedMasterService::InterMasterAckSlotRangeImported,
         &WrappedMasterService::InterMasterAllocateReplicas,
+        &WrappedMasterService::InterMasterAllocateReplicasForEpoch,
         &WrappedMasterService::InterMasterBatchGetReplicaList,
         &WrappedMasterService::InterMasterExportSlot,
         &WrappedMasterService::InterMasterExportSlotBatch,
@@ -2760,6 +2944,10 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::InterMasterFreeReplicas,
         &WrappedMasterService::InterMasterGetReplicaList,
         &WrappedMasterService::InterMasterHandshake,
+        &WrappedMasterService::InterMasterReadPartitionSnapshot,
+        &WrappedMasterService::InterMasterRetainPartitionSnapshots,
+        &WrappedMasterService::InterMasterStagePartitionSnapshot,
+        &WrappedMasterService::InterMasterEtcdOutage,
         &WrappedMasterService::InterMasterPutStart,
         &WrappedMasterService::InterMasterUpsertStart,
         &WrappedMasterService::RemoveObjectHeartbeat,

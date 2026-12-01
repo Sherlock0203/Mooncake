@@ -431,8 +431,9 @@ enum class ErrorCode : int32_t {
     UNAVAILABLE_IN_CURRENT_MODE =
         -1011,              ///< Request cannot be done in current mode.
     NOT_SUPPORTED = -1012,  ///< Operation is not supported in current mode.
-    SLOT_NOT_OWNED = -1013,  ///< Client must re-route to the slot owner.
-    SLOT_MIGRATING = -1014,  ///< Client must retry after slot metadata import.
+    PARTITION_NOT_OWNED =
+        -1013,  ///< Client must re-route to the partition owner.
+    PARTITION_MIGRATING = -1014,  ///< Client must retry after metadata import.
 
     // FILE errors (Range: -1100 to -1199)
     FILE_NOT_FOUND = -1100,       ///< File not found.
@@ -473,16 +474,16 @@ enum class ErrorCode : int32_t {
     TENANT_NOT_EMPTY = -1702,         ///< Tenant still owns objects or quota.
 
     // vsegment / Partition routing errors (Range: -1800 to -1899)
-    NOT_OWNER = -1800,            ///< Wrong SubMaster; response carries owner
-                                  ///< and route epoch.
-    STALE_ROUTE = -1801,          ///< route_epoch is stale; refresh KV PT and
-                                  ///< retry.
+    NOT_OWNER = -1800,              ///< Wrong SubMaster; response carries owner
+                                    ///< and route epoch.
+    STALE_ROUTE = -1801,            ///< route_epoch is stale; refresh KV PT and
+                                    ///< retry.
     MIGRATION_IN_PROGRESS = -1802,  ///< Partition is switching owners; PutStart
                                     ///< may bounded-retry.
-    STALE_ALLOCATOR_EPOCH = -1803,  ///< allocator_epoch is stale; retry with the
-                                    ///< same allocation_id.
-    VSEGMENT_NOT_FOUND = -1804,   ///< VSegmentView is missing.
-    VSEGMENT_INVALID = -1805,     ///< VSegmentView failed validation.
+    STALE_ALLOCATOR_EPOCH = -1803,  ///< allocator_epoch is stale; retry with
+                                    ///< the same allocation_id.
+    VSEGMENT_NOT_FOUND = -1804,     ///< VSegmentView is missing.
+    VSEGMENT_INVALID = -1805,       ///< VSegmentView failed validation.
 };
 
 int32_t toInt(ErrorCode errorCode) noexcept;

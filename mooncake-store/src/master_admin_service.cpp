@@ -322,15 +322,15 @@ bool MasterAdminServer::Start() {
                 }
                 // standby 覆盖率（§16.18.2 满配缺口可观测化）：provider
                 // 拷贝于锁内、调用在锁外（live etcd 读不持 state_mutex_）；
-                // 行尾 owned_slots 槽位约定不变。
+                // 行尾 owned_partitions 槽位约定不变。
                 log_stream << ", standby_coverage={"
                            << (snapshot.standby_coverage_provider
                                    ? snapshot.standby_coverage_provider()
                                    : std::string("n/a"))
                            << "}";
-                log_stream << ", owned_slots="
+                log_stream << ", owned_partitions="
                            << (snapshot.service
-                                   ? snapshot.service->GetOwnedSlotCount()
+                                   ? snapshot.service->GetOwnedPartitionCount()
                                    : 0u);
                 LOG(INFO) << log_stream.str();
                 // vsegment/psegment 术语的周期状态行（独立于 Master Admin

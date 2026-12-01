@@ -47,6 +47,16 @@ void Remove(const std::filesystem::path& path) {
 
 }  // namespace
 
+bool TestFailPoint::Armed(std::string_view name) {
+    const char* directory = std::getenv("MOONCAKE_TEST_FAILPOINT_DIR");
+    if (directory == nullptr || !IsValidName(name)) {
+        return false;
+    }
+    std::error_code error;
+    return std::filesystem::is_regular_file(
+        std::filesystem::path(directory) / (std::string(name) + ".arm"), error);
+}
+
 bool TestFailPoint::Wait(std::string_view name) {
     const char* directory = std::getenv("MOONCAKE_TEST_FAILPOINT_DIR");
     if (directory == nullptr || !IsValidName(name)) {
@@ -108,6 +118,7 @@ bool TestFailPoint::Wait(std::string_view name) {
 
 namespace mooncake {
 
+bool TestFailPoint::Armed(std::string_view) { return false; }
 bool TestFailPoint::Wait(std::string_view) { return false; }
 
 }  // namespace mooncake

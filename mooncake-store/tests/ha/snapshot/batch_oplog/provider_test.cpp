@@ -17,6 +17,7 @@
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/snapshot/batch_oplog/codec.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/batch_oplog/writer.h"
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 
 namespace mooncake::test {
@@ -29,6 +30,7 @@ class EmptyBackend final : public HaKvBackend {
     }
 
     ErrorCode Get(std::string_view key, std::string& value) override {
+        if (key == fail_get_key) return ErrorCode::ETCD_OPERATION_ERROR;
         auto it = values_.find(std::string(key));
         if (it == values_.end()) {
             return ErrorCode::ETCD_KEY_NOT_EXIST;
@@ -65,6 +67,7 @@ class EmptyBackend final : public HaKvBackend {
     }
 
     std::string fail_range_begin;
+    std::string fail_get_key;
 
    private:
     std::map<std::string, std::string> values_;
@@ -201,13 +204,14 @@ TEST_F(BatchOpLogSnapshotProviderTest, EmptyCompleteHistoryIsAValidBaseline) {
     EXPECT_TRUE(registry.GetAllSegments().empty());
 }
 
-TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
+TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorruptOrUnavailable) {
     LocalFileSnapshotObjectStore object_store(root_);
     EmptyBackend backend;
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildDurablePrefixKey("clusterA"),
                           EncodeDurablePrefix({.batch_id = 0, .last_seq = 0})));
 
+    constexpr ViewVersionId kFallbackView = 7;
     const std::string snapshot_id = "0-7";
     const std::string segments_key =
         ha::BuildBatchOpLogSnapshotSegmentsKey("snapshots", snapshot_id);
@@ -219,6 +223,7 @@ TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
         .key = segments_key,
         .stored_size = segments.size(),
         .crc32c = Crc32cValue(segments.data(), segments.size())};
+    manifest.producer_view_version = kFallbackView;
     const std::string manifest_key =
         ha::BuildBatchOpLogSnapshotManifestKey("snapshots", snapshot_id);
     const std::string manifest_bytes =
@@ -231,6 +236,7 @@ TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
     descriptor.manifest_size = manifest_bytes.size();
     descriptor.manifest_crc32c =
         Crc32cValue(manifest_bytes.data(), manifest_bytes.size());
+    descriptor.producer_view_version = kFallbackView;
     const std::string descriptor_bytes =
         ha::EncodeBatchOpLogSnapshotDescriptor(descriptor);
     const std::string descriptor_key =
@@ -252,6 +258,12 @@ TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(0u, result->last_included_seq);
     EXPECT_EQ(0u, metadata.GetKeyCount());
+    EXPECT_EQ(kFallbackView, result->producer_view_version);
+
+    backend.fail_get_key = ha::BuildBatchOpLogSnapshotLatestKey("clusterA");
+    const auto after_timeout = provider.RestoreBaseline(metadata, registry);
+    ASSERT_TRUE(after_timeout.has_value());
+    EXPECT_EQ(kFallbackView, after_timeout->producer_view_version);
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest, ReturnsFinalCursorAfterSuffixReplay) {
@@ -326,6 +338,61 @@ TEST_F(BatchOpLogSnapshotProviderTest, ReturnsFinalCursorAfterSuffixReplay) {
         1u, HAMetricManager::instance().get_snapshot_runtime().suffix_batches);
     EXPECT_EQ(2u,
               HAMetricManager::instance().get_snapshot_runtime().durable_batch);
+}
+
+TEST_F(BatchOpLogSnapshotProviderTest, PrefersValidPeerLatestOverLocalFallback) {
+    const std::string cluster = "clusterA";
+    const std::string source = PartitionOpLogSourceId(3);
+    const auto root = ha::BuildBatchOpLogSnapshotRoot(cluster, source);
+    LocalFileSnapshotObjectStore local(root_ + "/local");
+    LocalFileSnapshotObjectStore broken_peer(root_ + "/broken-peer");
+    LocalFileSnapshotObjectStore healthy_peer(root_ + "/healthy-peer");
+    StandbyMetadataStore input;
+    const auto fallback = BatchOpLogSnapshotWriter(local).WriteMaterialized(
+        input, {1, 1}, 7, {}, root, "1-7", 4, 1);
+    const auto latest = BatchOpLogSnapshotWriter(healthy_peer).WriteMaterialized(
+        input, {2, 2}, 8, {}, root, "2-8", 4, 2);
+    ASSERT_TRUE(fallback) << fallback.error();
+    ASSERT_TRUE(latest) << latest.error();
+    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(*latest);
+    ASSERT_TRUE(descriptor);
+    const auto descriptor_key = ha::BuildBatchOpLogSnapshotDescriptorKey(root, "2-8");
+    ASSERT_TRUE(broken_peer.UploadString(descriptor_key, *latest));
+    ASSERT_TRUE(broken_peer.UploadString(descriptor->manifest_key,
+                                        std::string(descriptor->manifest_size, 'x')));
+
+    EmptyBackend backend;
+    ASSERT_EQ(backend.Put(ha::BuildBatchOpLogSnapshotLatestKey(cluster, source), *latest),
+              ErrorCode::OK);
+    ASSERT_EQ(backend.Put(ha::BuildBatchOpLogSnapshotFallbackKey(cluster, source), *fallback),
+              ErrorCode::OK);
+    ASSERT_EQ(backend.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster, source), "1"),
+              ErrorCode::OK);
+    ASSERT_EQ(backend.Put(BuildDurablePrefixKey(cluster, source), EncodeDurablePrefix({2, 2})),
+              ErrorCode::OK);
+    OpLogEntry entry;
+    entry.sequence_id = 2;
+    entry.op_type = OpType::REMOVE;
+    entry.object_key = "suffix-key";
+    OpLogBatchRecord batch;
+    batch.batch_id = batch.first_seq = batch.last_seq = 2;
+    batch.entries.push_back(std::move(entry));
+    ASSERT_EQ(backend.Put(BuildBatchRecordKey(cluster, 2, source), EncodeOpLogBatchRecord(batch)),
+              ErrorCode::OK);
+
+    BatchOpLogSnapshotProvider provider(cluster, backend, local, root, source);
+    StandbyMetadataStore metadata;
+    StandbySegmentRegistry registry;
+    const auto preferred = provider.RestoreBaseline(metadata, registry, nullptr, 0, {},
+                                                     {&broken_peer, &healthy_peer});
+    ASSERT_TRUE(preferred) << preferred.error();
+    EXPECT_EQ(preferred->last_included_batch_id, 2u);
+    EXPECT_EQ(preferred->last_applied_batch_id, 2u);
+    const auto recovered = provider.RestoreBaseline(metadata, registry, nullptr, 0, {},
+                                                     {&broken_peer});
+    ASSERT_TRUE(recovered) << recovered.error();
+    EXPECT_EQ(recovered->last_included_batch_id, 1u);
+    EXPECT_EQ(recovered->last_applied_batch_id, 2u);
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest,

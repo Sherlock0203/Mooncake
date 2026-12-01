@@ -61,6 +61,7 @@ class BatchOpLogSnapshotCapture {
 
    private:
     friend class HotStandbyService;
+    friend class BatchOpLogSnapshotWriter;
 
     struct LeaseState {
         std::condition_variable cv;

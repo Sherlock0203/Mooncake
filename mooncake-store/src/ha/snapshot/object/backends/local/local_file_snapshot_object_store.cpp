@@ -1,6 +1,7 @@
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <fstream>
 #include <sstream>
 
@@ -83,6 +84,34 @@ bool LocalFileSnapshotObjectStore::IsPathWithinBase(
     return base_end == base_path_.end();
 }
 
+tl::expected<SnapshotObjectSlice, std::string>
+LocalFileSnapshotObjectStore::ReadSlice(const std::string& key, uint64_t offset,
+                                        uint64_t length) const {
+    const auto path = KeyToPath(key);
+    if (length > kSnapshotPeerReadBytes || !IsPathWithinBase(path)) {
+        return tl::make_unexpected("Invalid snapshot slice");
+    }
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        return tl::make_unexpected(errno == ENOENT ? "File not found: " + key
+                                                    : "Cannot open snapshot artifact: " + key);
+    }
+    const auto end = file.tellg();
+    if (end < 0 || offset > static_cast<uint64_t>(end)) {
+        return tl::make_unexpected("Snapshot slice is outside the file: " + key);
+    }
+    const auto size = static_cast<uint64_t>(end);
+    SnapshotObjectSlice result{size, std::vector<uint8_t>(std::min(length, size - offset))};
+    if (!result.second.empty()) {
+        file.seekg(static_cast<std::streamoff>(offset));
+        if (!file.read(reinterpret_cast<char*>(result.second.data()),
+                       static_cast<std::streamsize>(result.second.size()))) {
+            return tl::make_unexpected("Cannot read snapshot slice: " + key);
+        }
+    }
+    return result;
+}
+
 tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBuffer(
     const std::string& key, const std::vector<uint8_t>& buffer) {
     if (buffer.empty()) {
@@ -115,6 +144,10 @@ tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBuffer(
     }
 
     file.close();
+    if (!file) {
+        return tl::make_unexpected(fmt::format(
+            "Failed to close snapshot file after writing: {}", full_path.string()));
+    }
     VLOG(1) << "Successfully uploaded buffer to: " << full_path
             << ", size: " << buffer.size();
     return {};
@@ -187,6 +220,10 @@ tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadString(
     }
 
     file.close();
+    if (!file) {
+        return tl::make_unexpected(fmt::format(
+            "Failed to close snapshot file after writing: {}", full_path.string()));
+    }
     VLOG(1) << "Successfully uploaded string to: " << full_path;
     return {};
 }

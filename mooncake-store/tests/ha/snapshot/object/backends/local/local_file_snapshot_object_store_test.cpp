@@ -128,6 +128,29 @@ TEST_F(LocalFileSnapshotObjectStoreTest, InspectObjectReturnsSize) {
     EXPECT_FALSE(inspection->crc32c.has_value());
 }
 
+TEST_F(LocalFileSnapshotObjectStoreTest, ReadSliceRespectsBoundsAndSnapshotRoot) {
+    std::vector<uint8_t> data(kSnapshotPeerReadBytes + 5, 17);
+    data.back() = 99;
+    ASSERT_TRUE(backend_->UploadBuffer("partition/chunk", data));
+    const auto size = backend_->ReadSlice("partition/chunk", 0, 0);
+    ASSERT_TRUE(size);
+    EXPECT_EQ(size->first, data.size());
+    EXPECT_TRUE(size->second.empty());
+    const auto first = backend_->ReadSlice("partition/chunk", 0, kSnapshotPeerReadBytes);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->second.size(), kSnapshotPeerReadBytes);
+    const auto tail = backend_->ReadSlice("partition/chunk", kSnapshotPeerReadBytes,
+                                         kSnapshotPeerReadBytes);
+    ASSERT_TRUE(tail);
+    EXPECT_EQ(tail->second, (std::vector<uint8_t>{17, 17, 17, 17, 99}));
+    EXPECT_FALSE(backend_->ReadSlice("partition/chunk", data.size() + 1, 1));
+    EXPECT_FALSE(backend_->ReadSlice("partition/chunk", 0, kSnapshotPeerReadBytes + 1));
+    EXPECT_FALSE(backend_->ReadSlice("../outside", 0, 1));
+    const auto missing = backend_->ReadSlice("partition/missing", 0, 1);
+    ASSERT_FALSE(missing);
+    EXPECT_TRUE(backend_->IsNotFoundError(missing.error()));
+}
+
 TEST_F(LocalFileSnapshotObjectStoreTest, UploadBuffer_CreatesSubdirectories) {
     std::vector<uint8_t> data = {42};
     auto result = backend_->UploadBuffer("a/b/c/deep_file", data);

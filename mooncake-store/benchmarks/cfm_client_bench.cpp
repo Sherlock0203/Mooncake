@@ -58,7 +58,8 @@
 #include "glog/logging.h"
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
-#include "cvm/slot_hash.h"
+#include "cvm/legacy_partition_layout.h"
+#include "partition/partition_router.h"
 #include "io_pattern/cfm_ownership_client.h"
 #include "io_pattern/cfm_protocol.h"
 #include "io_pattern/cfm_service.h"
@@ -389,83 +390,25 @@ SubmasterEndpointResolver ResolveCfmEndpointOwnership() {
         return {};
     }
 
-    // CVM multi-submaster: masters registry + slot ownership.
-    std::vector<mooncake::cvm::MasterRegistration> masters;
-    mooncake::ViewVersionId version = 0;
-    err = mooncake::cvm::EtcdViewStore::LoadAllMasters(cluster_namespace,
-                                                       masters, version);
+    mooncake::cvm::RouteTable table;
+    std::string raw;
+    err = mooncake::cvm::EtcdViewStore::LoadRouteTable(cluster_namespace, table,
+                                                       raw);
+    auto router = std::make_shared<mooncake::partition::PartitionRouter>();
+    if (err == ErrorCode::OK) {
+        err = router->LoadRouteTable(table);
+    } else if (err == ErrorCode::ETCD_KEY_NOT_EXIST &&
+               mooncake::cvm::LegacySubmasterLayoutEnabled()) {
+        err = router->LoadLegacyRouteFallback(cluster_namespace);
+    }
     if (err != ErrorCode::OK) {
-        LOG(FATAL) << "cfm_endpoint: LoadAllMasters failed for namespace '"
+        LOG(FATAL) << "cfm_endpoint: cannot load routes for namespace '"
                    << cluster_namespace << "': " << toString(err);
         return {};
     }
-
-    std::map<std::string, std::string> address_by_master;  // id -> host:port
-    std::vector<std::string> primary_ids;
-    for (const auto& reg : masters) {
-        if (reg.role ==
-                static_cast<int32_t>(mooncake::cvm::MasterRole::kPrimary) &&
-            !reg.address.empty()) {
-            address_by_master[reg.master_id] = reg.address;
-            primary_ids.push_back(reg.master_id);
-        }
-    }
-    if (primary_ids.empty()) {
-        LOG(FATAL) << "cfm_endpoint: no primary SubMaster registered under "
-                      "/cvm/"
-                   << cluster_namespace << "/masters";
-        return {};
-    }
-    std::sort(primary_ids.begin(), primary_ids.end());
-
-    // Prefer the authoritative ring_slots route published by CvmController
-    // (§16 ring_slots model, same derivation as client PartitionRouter);
-    // fall back to the consistent-hash ring used by the masters themselves
-    // (§15 legacy).
-    uint32_t group_count = 0;
-    mooncake::cvm::RingMeta ring_meta;
-    if (mooncake::cvm::EtcdViewStore::LoadClusterMeta(cluster_namespace,
-                                                     ring_meta, version) ==
-        ErrorCode::OK) {
-        group_count = std::max<uint32_t>(1, ring_meta.slot_group_count);
-    }
-    std::vector<mooncake::cvm::RingSlotAssign> assigns;
-    std::vector<std::string> rank_to_primary;
-    const ErrorCode slot_err =
-        mooncake::cvm::EtcdViewStore::LoadAllRingSlotAssigns(
-            cluster_namespace, assigns, version);
-    if (slot_err == ErrorCode::OK && group_count > 0) {
-        rank_to_primary =
-            mooncake::cvm::BuildRankToPrimary(assigns, group_count);
-    }
-    const bool has_owner_table = !rank_to_primary.empty();
-    LOG(INFO) << "cfm_endpoint: CVM namespace '" << cluster_namespace
-              << "' has " << primary_ids.size() << " primary submaster(s), "
-              << (has_owner_table ? assigns.size() : 0)
-              << " ring_slots records"
-              << (has_owner_table ? "" : " (falling back to hash ring)");
-
-    return [address_by_master = std::move(address_by_master),
-            primary_ids = std::move(primary_ids),
-            rank_to_primary = std::move(rank_to_primary), group_count,
-            has_owner_table](const TenantId& tenant,
-                             const std::string& key)
-        -> std::optional<std::string> {
-        const uint16_t slot = mooncake::cvm::KeySlot(tenant, key);
-        std::string owner;
-        if (has_owner_table) {
-            const uint32_t rank =
-                mooncake::cvm::SlotToRank(slot, group_count);
-            if (rank < rank_to_primary.size()) {
-                owner = rank_to_primary[rank];
-            }
-        }
-        if (owner.empty()) {
-            owner = mooncake::cvm::ResolveSlotOwnerOnRing(primary_ids, slot);
-        }
-        const auto address = address_by_master.find(owner);
-        if (address == address_by_master.end()) return std::nullopt;
-        return address->second;
+    return [router = std::move(router)](const TenantId& tenant,
+                                        const std::string& key) {
+        return router->Route(tenant, key);
     };
 #endif
 }

@@ -96,14 +96,14 @@ struct StandbyObjectEntry {
  * stay in their segments). Serialized with struct_pack (msgpack binary) and
  * stored as a binary etcd value.
  */
-struct SlotMetadataExport {
-    uint16_t slot{0};
+struct PartitionMetadataExport {
+    uint16_t partition_id{0};
     std::string source_master_id;
     std::vector<StandbyObjectEntry> objects;
     struct_pack::compatible<vsegment::PartitionVSegmentSnapshot, 1>
         vsegment_partition;
 
-    YLT_REFL(SlotMetadataExport, slot, source_master_id, objects,
+    YLT_REFL(PartitionMetadataExport, partition_id, source_master_id, objects,
              vsegment_partition);
 };
 

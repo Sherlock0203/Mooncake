@@ -86,7 +86,7 @@ ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
                             &value_size, &go_revision_id, &err_msg);
     if (ret == -2) {
         // Key-not-found is an expected outcome for existence probes (e.g.
-        // ImportSlotMetadata checking for a graceful export). Downgrade to
+        // ImportPartitionMetadata checking for a graceful export). Downgrade to
         // VLOG to avoid ERROR-level spam for benign misses.
         VLOG(1) << "key=" << std::string(key, key_size)
                 << ", error=" << err_msg;
@@ -103,6 +103,52 @@ ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
     revision_id = static_cast<EtcdRevisionId>(go_revision_id);
     free(value_ptr);
     return ErrorCode::OK;
+}
+
+bool EtcdHelper::ProbeQuorum(std::string_view key, int timeout_ms) {
+    return EtcdStoreProbeQuorumWrapper(const_cast<char*>(key.data()),
+                                       static_cast<int>(key.size()),
+                                       timeout_ms) == 0;
+}
+
+tl::expected<bool, ErrorCode> EtcdHelper::HasNoSpaceAlarm(int timeout_ms) {
+    const auto result = EtcdStoreNoSpaceAlarmWrapper(timeout_ms);
+    if (result < 0) {
+        return tl::unexpected(ErrorCode::ETCD_OPERATION_ERROR);
+    }
+    return result != 0;
+}
+
+tl::expected<uint64_t, ErrorCode> EtcdHelper::MaxBackendBytes(int timeout_ms) {
+    const auto bytes = EtcdStoreMaxBackendBytesWrapper(timeout_ms);
+    if (bytes < 0) return tl::unexpected(ErrorCode::ETCD_OPERATION_ERROR);
+    return static_cast<uint64_t>(bytes);
+}
+
+ErrorCode EtcdHelper::GetRevisioned(std::string_view key, bool serializable,
+                                    std::string& value,
+                                    EtcdRevisionId& mod_revision,
+                                    EtcdRevisionId& read_revision) {
+    char* data = nullptr;
+    int size = 0;
+    GoInt64 mod = 0, read = 0;
+    const int rc = EtcdStoreGetRevisionedWrapper(
+        const_cast<char*>(key.data()), static_cast<int>(key.size()),
+        serializable, &data, &size, &mod, &read);
+    mod_revision = mod;
+    read_revision = read;
+    if (rc == 0) {
+        if (size == 0) {
+            value.clear();
+        } else {
+            value.assign(data, size);
+        }
+    }
+    free(data);
+    if (rc == -2) {
+        return ErrorCode::ETCD_KEY_NOT_EXIST;
+    }
+    return rc == 0 ? ErrorCode::OK : ErrorCode::ETCD_OPERATION_ERROR;
 }
 
 ErrorCode EtcdHelper::CreateWithLease(const char* key, const size_t key_size,
@@ -311,17 +357,20 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
     std::vector<char*> put_values;
     std::vector<int> put_value_sizes;
     std::vector<int> put_preserve_leases;
+    std::vector<GoInt64> put_leases;
     put_keys.reserve(puts.size());
     put_key_sizes.reserve(puts.size());
     put_values.reserve(puts.size());
     put_value_sizes.reserve(puts.size());
     put_preserve_leases.reserve(puts.size());
+    put_leases.reserve(puts.size());
     for (const auto& put : puts) {
         put_keys.push_back(const_cast<char*>(put.key.data()));
         put_key_sizes.push_back(static_cast<int>(put.key.size()));
         put_values.push_back(const_cast<char*>(put.value.data()));
         put_value_sizes.push_back(static_cast<int>(put.value.size()));
         put_preserve_leases.push_back(put.preserve_lease ? 1 : 0);
+        put_leases.push_back(static_cast<GoInt64>(put.lease_id));
     }
     std::vector<char*> deletes;
     std::vector<int> delete_sizes;
@@ -338,7 +387,7 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
         compare_values.data(), compare_value_sizes.data(),
         compare_revisions.data(), static_cast<int>(compares.size()),
         put_keys.data(), put_key_sizes.data(), put_values.data(),
-        put_value_sizes.data(), put_preserve_leases.data(),
+        put_value_sizes.data(), put_preserve_leases.data(), put_leases.data(),
         static_cast<int>(puts.size()), deletes.data(), delete_sizes.data(),
         static_cast<int>(delete_keys.size()), &err_msg);
     if (ret == -2) {
@@ -410,6 +459,12 @@ ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
         return ErrorCode::ETCD_OPERATION_ERROR;
     }
     return ErrorCode::OK;
+}
+
+ErrorCode EtcdHelper::KeepAliveOnce(EtcdLeaseId lease_id, int timeout_ms) {
+    return EtcdStoreKeepAliveOnceWrapper(lease_id, timeout_ms) == 0
+               ? ErrorCode::OK
+               : ErrorCode::ETCD_OPERATION_ERROR;
 }
 
 ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id) {
@@ -500,21 +555,22 @@ ErrorCode EtcdHelper::Create(const char* key, const size_t key_size,
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
-                                     const size_t start_key_size,
-                                     const char* end_key,
-                                     const size_t end_key_size, size_t limit,
-                                     std::string& json,
-                                     EtcdRevisionId& revision_id) {
+ErrorCode EtcdHelper::GetRangeAsJson(
+    const char* start_key, const size_t start_key_size, const char* end_key,
+    const size_t end_key_size, size_t limit, std::string& json,
+    EtcdRevisionId& revision_id, bool serializable) {
     char* err_msg = nullptr;
     char* json_ptr = nullptr;
     int json_size = 0;
     GoInt64 go_revision_id = 0;
     // Go wrapper takes int limit.
-    int ret = EtcdStoreGetRangeAsJsonWrapper(
-        const_cast<char*>(start_key), (int)start_key_size,
-        const_cast<char*>(end_key), (int)end_key_size, (int)limit, &json_ptr,
-        &json_size, &go_revision_id, &err_msg);
+    const auto get_range = serializable
+                               ? EtcdStoreGetSerializableRangeAsJsonWrapper
+                               : EtcdStoreGetRangeAsJsonWrapper;
+    int ret =
+        get_range(const_cast<char*>(start_key), (int)start_key_size,
+                  const_cast<char*>(end_key), (int)end_key_size, (int)limit,
+                  &json_ptr, &json_size, &go_revision_id, &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "start_key=" << std::string(start_key, start_key_size)
                    << ", end_key=" << std::string(end_key, end_key_size)
@@ -598,12 +654,13 @@ ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
     const char* prefix, const size_t prefix_size, EtcdRevisionId start_revision,
     void* callback_context,
     void (*callback_func)(void*, const char*, size_t, const char*, size_t, int,
-                          int64_t)) {
+                          int64_t),
+    bool event_revision) {
     char* err_msg = nullptr;
     void* callback_func_ptr = reinterpret_cast<void*>(callback_func);
     int ret = EtcdStoreWatchWithPrefixFromRevisionWrapper(
         const_cast<char*>(prefix), (int)prefix_size,
-        static_cast<GoInt64>(start_revision), callback_context,
+        static_cast<GoInt64>(start_revision), event_revision, callback_context,
         callback_func_ptr, &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "prefix=" << std::string(prefix, prefix_size)
@@ -613,6 +670,21 @@ ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
         return ErrorCode::ETCD_OPERATION_ERROR;
     }
     return ErrorCode::OK;
+}
+
+ErrorCode EtcdHelper::WatchKeyFromRevision(
+    std::string_view key, std::string_view handle,
+    EtcdRevisionId start_revision, void* callback_context,
+    void (*callback)(void*, const char*, size_t, const char*, size_t, int,
+                     int64_t)) {
+    char* message = nullptr;
+    const int rc = EtcdStoreWatchKeyFromRevisionWrapper(
+        const_cast<char*>(key.data()), static_cast<int>(key.size()),
+        const_cast<char*>(handle.data()), static_cast<int>(handle.size()),
+        start_revision, callback_context, reinterpret_cast<void*>(callback),
+        &message);
+    free(message);
+    return rc == 0 ? ErrorCode::OK : ErrorCode::ETCD_OPERATION_ERROR;
 }
 
 ErrorCode EtcdHelper::CancelWatchWithPrefix(const char* prefix,
@@ -637,6 +709,24 @@ ErrorCode EtcdHelper::WaitWatchWithPrefixStopped(const char* prefix,
         const_cast<char*>(prefix), (int)prefix_size, timeout_ms, &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "prefix=" << std::string(prefix, prefix_size)
+                   << ", timeout_ms=" << timeout_ms
+                   << ", error=" << (err_msg ? err_msg : "unknown");
+        if (err_msg) {
+            free(err_msg);
+        }
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode EtcdHelper::StopWatchWithPrefix(const std::string& prefix,
+                                         int timeout_ms) {
+    char* err_msg = nullptr;
+    int ret = EtcdStoreStopWatchWithPrefixWrapper(
+        const_cast<char*>(prefix.data()), static_cast<int>(prefix.size()),
+        timeout_ms, &err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "prefix=" << prefix
                    << ", timeout_ms=" << timeout_ms
                    << ", error=" << (err_msg ? err_msg : "unknown");
         if (err_msg) {
@@ -699,6 +789,27 @@ ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
+bool EtcdHelper::ProbeQuorum(std::string_view, int) { return false; }
+
+tl::expected<bool, ErrorCode> EtcdHelper::HasNoSpaceAlarm(int) {
+    return tl::unexpected(ErrorCode::ETCD_OPERATION_ERROR);
+}
+
+tl::expected<uint64_t, ErrorCode> EtcdHelper::MaxBackendBytes(int) {
+    return tl::unexpected(ErrorCode::ETCD_OPERATION_ERROR);
+}
+
+ErrorCode EtcdHelper::GetRevisioned(std::string_view, bool, std::string&,
+                                    EtcdRevisionId&, EtcdRevisionId&) {
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::WatchKeyFromRevision(
+    std::string_view, std::string_view, EtcdRevisionId, void*,
+    void (*)(void*, const char*, size_t, const char*, size_t, int, int64_t)) {
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
 ErrorCode EtcdHelper::CreateWithLease(const char* key, const size_t key_size,
                                       const char* value,
                                       const size_t value_size,
@@ -757,6 +868,10 @@ ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
     (void)key;
     (void)key_size;
     LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::KeepAliveOnce(EtcdLeaseId, int) {
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
@@ -822,12 +937,10 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
-                                     const size_t start_key_size,
-                                     const char* end_key,
-                                     const size_t end_key_size, size_t limit,
-                                     std::string& json,
-                                     EtcdRevisionId& revision_id) {
+ErrorCode EtcdHelper::GetRangeAsJson(
+    const char* start_key, const size_t start_key_size, const char* end_key,
+    const size_t end_key_size, size_t limit, std::string& json,
+    EtcdRevisionId& revision_id, bool serializable) {
     (void)start_key;
     (void)start_key_size;
     (void)end_key;
@@ -835,6 +948,7 @@ ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
     (void)limit;
     (void)json;
     (void)revision_id;
+    (void)serializable;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
@@ -874,7 +988,8 @@ ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
     const char* prefix, const size_t prefix_size, EtcdRevisionId start_revision,
     void* callback_context,
     void (*callback_func)(void*, const char*, size_t, const char*, size_t, int,
-                          int64_t)) {
+                          int64_t),
+    bool /*event_revision*/) {
     (void)prefix;
     (void)prefix_size;
     (void)start_revision;
@@ -897,6 +1012,14 @@ ErrorCode EtcdHelper::WaitWatchWithPrefixStopped(const char* prefix,
                                                  int timeout_ms) {
     (void)prefix;
     (void)prefix_size;
+    (void)timeout_ms;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::StopWatchWithPrefix(const std::string& prefix,
+                                         int timeout_ms) {
+    (void)prefix;
     (void)timeout_ms;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;

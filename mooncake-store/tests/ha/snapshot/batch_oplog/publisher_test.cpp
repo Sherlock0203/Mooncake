@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "cvm/cvm_keys.h"
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/snapshot_maintenance_lease.h"
@@ -277,6 +278,69 @@ TEST(BatchOpLogSnapshotPublisherTest, FencesLatestAndFallbackRaces) {
     EXPECT_EQ(
         first,
         backend.values[ha::BuildBatchOpLogSnapshotFallbackKey("cluster")]);
+}
+
+TEST(BatchOpLogSnapshotPublisherTest, SubmasterFencesProtectPublishedPointers) {
+    enum class Change { kNone, kAssignment, kJob, kLeaderTerm };
+    for (const auto change : {Change::kNone, Change::kAssignment, Change::kJob,
+                              Change::kLeaderTerm}) {
+        SCOPED_TRACE(static_cast<int>(change));
+        FakeBackend backend;
+        auto lease = SnapshotMaintenanceLease::MakeForTesting("cluster", "101");
+        ASSERT_EQ(
+            backend.Put(ha::BuildBatchOpLogSnapshotMaintenanceKey("cluster"),
+                        "101"),
+            ErrorCode::OK);
+        const auto assignment = cvm::AssignmentKey("cluster", 7);
+        const auto job = cvm::PartitionSnapshotJobKey("cluster", 7);
+        const auto leader = cvm::MasterRegistrationKey("cluster", "leader");
+        ASSERT_EQ(backend.Put(assignment, "owner-at-epoch-7"), ErrorCode::OK);
+        ASSERT_EQ(backend.Put(job, "current-snapshot-job"), ErrorCode::OK);
+        ASSERT_EQ(backend.Put(leader, "registered"), ErrorCode::OK);
+        const std::vector<KvCompare> fences{
+            {assignment, KvCompareKind::kValueEquals, "owner-at-epoch-7"},
+            {job, KvCompareKind::kValueEquals, "current-snapshot-job"},
+            {leader,
+             KvCompareKind::kCreateRevisionEquals,
+             {},
+             backend.create_revisions.at(leader)}};
+
+        BatchOpLogSnapshotPublisher publisher(backend, "cluster");
+        const auto latest = ha::BuildBatchOpLogSnapshotLatestKey("cluster");
+        const auto fallback = ha::BuildBatchOpLogSnapshotFallbackKey("cluster");
+        const auto first = MakeDescriptor(1);
+        ASSERT_EQ(publisher.Publish(*lease, first, nullptr, fences),
+                  ErrorCode::OK);
+
+        switch (change) {
+            case Change::kAssignment:
+                backend.mutate_key = assignment;
+                backend.mutate_value = "owner-at-epoch-8";
+                break;
+            case Change::kJob:
+                backend.mutate_key = job;
+                backend.mutate_value = "replacement-snapshot-job";
+                break;
+            case Change::kLeaderTerm:
+                ++backend.create_revisions.at(leader);
+                break;
+            case Change::kNone:
+                break;
+        }
+
+        const auto candidate = MakeDescriptor(2);
+        const auto result =
+            publisher.Publish(*lease, candidate, nullptr, fences);
+        if (change == Change::kNone) {
+            ASSERT_EQ(result, ErrorCode::OK);
+            EXPECT_EQ(backend.values.at(latest), candidate);
+            EXPECT_EQ(backend.values.at(fallback), first);
+        } else {
+            EXPECT_EQ(result, ErrorCode::ETCD_TRANSACTION_FAIL);
+            EXPECT_EQ(backend.values.at(latest), first);
+            EXPECT_FALSE(backend.values.contains(fallback));
+        }
+    }
 }
 
 TEST(BatchOpLogSnapshotPublisherTest, RejectsCandidateFromAnotherLease) {

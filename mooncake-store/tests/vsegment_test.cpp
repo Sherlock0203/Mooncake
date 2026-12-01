@@ -195,10 +195,10 @@ TEST(VSegmentKeysTest, PartitionQuotaSnapshotIsClusterScoped) {
 TEST(VSegmentMigrationTest, SlotExportAcceptsLegacyPayload) {
     LegacySlotMetadataExport legacy{7, "submaster-a", {}};
     auto bytes = struct_pack::serialize(legacy);
-    SlotMetadataExport decoded;
+    PartitionMetadataExport decoded;
     ASSERT_EQ(struct_pack::deserialize_to(decoded, bytes),
               struct_pack::errc::ok);
-    EXPECT_EQ(decoded.slot, 7);
+    EXPECT_EQ(decoded.partition_id, 7);
     EXPECT_EQ(decoded.source_master_id, "submaster-a");
     EXPECT_FALSE(decoded.vsegment_partition.has_value());
 }
@@ -2570,7 +2570,7 @@ TEST(VSegmentIntegrationTest, OrdinaryPutReturnsAndCommitsVSegmentReplica) {
     const std::string key = "ordinary-vsegment-put";
     const auto& tenant = TenantId::Default();
     const std::string partition_id =
-        std::to_string(cvm::KeySlot(tenant, key));
+        std::to_string(cvm::KeyToPartitionId(tenant, key));
     PartitionPhysicalQuotaSnapshot quota;
     quota.config_generation = 1;
     quota.policy_digest = "policy";
@@ -2618,7 +2618,7 @@ TEST(VSegmentLayoutMasterTest, BatchAndSingleResponsesCarryResolvedLayouts) {
     const std::string key = "layout-master-batch";
     const auto& tenant = TenantId::Default();
     const std::string partition_id =
-        std::to_string(cvm::KeySlot(tenant, key));
+        std::to_string(cvm::KeyToPartitionId(tenant, key));
     const UUID segment_a = generate_uuid();
     const UUID segment_b = generate_uuid();
 
@@ -2795,7 +2795,7 @@ TEST(VSegmentIntegrationTest, OrdinaryMemoryRevokeRemovesVSegmentReplica) {
     const std::string key = "ordinary-vsegment-revoke";
     const auto& tenant = TenantId::Default();
     const std::string partition_id =
-        std::to_string(cvm::KeySlot(tenant, key));
+        std::to_string(cvm::KeyToPartitionId(tenant, key));
     PartitionPhysicalQuotaSnapshot quota;
     quota.config_generation = 1;
     quota.policy_digest = "policy";
@@ -2829,7 +2829,7 @@ TEST(VSegmentIntegrationTest, SizeChangingUpsertReleasesOldAndNewRanges) {
     const std::string key = "vsegment-upsert-release";
     const auto& tenant = TenantId::Default();
     const std::string partition_id =
-        std::to_string(cvm::KeySlot(tenant, key));
+        std::to_string(cvm::KeyToPartitionId(tenant, key));
     PartitionPhysicalQuotaSnapshot quota;
     quota.config_generation = 1;
     quota.policy_digest = "policy";
@@ -2872,7 +2872,8 @@ TEST(VSegmentIntegrationTest, SizeChangingUpsertReleasesOldAndNewRanges) {
 TEST(VSegmentIntegrationTest, ZeroTimeoutUpsertReusesLeasedCommittedRange) {
     const std::string key = "vsegment-zero-timeout-upsert";
     const auto& tenant = TenantId::Default();
-    const std::string partition_id = std::to_string(cvm::KeySlot(tenant, key));
+    const std::string partition_id =
+        std::to_string(cvm::KeyToPartitionId(tenant, key));
     PartitionPhysicalQuotaSnapshot quota;
     quota.config_generation = 1;
     quota.policy_digest = "policy";
@@ -2935,7 +2936,8 @@ TEST(VSegmentIntegrationTest, ZeroTimeoutUpsertReusesLeasedCommittedRange) {
 TEST(VSegmentIntegrationTest, SameSizeUpsertRevokeReleasesCommittedRange) {
     const std::string key = "vsegment-upsert-inplace-revoke";
     const auto& tenant = TenantId::Default();
-    const std::string partition_id = std::to_string(cvm::KeySlot(tenant, key));
+    const std::string partition_id =
+        std::to_string(cvm::KeyToPartitionId(tenant, key));
     PartitionPhysicalQuotaSnapshot quota;
     quota.config_generation = 1;
     quota.policy_digest = "policy";
@@ -3045,7 +3047,7 @@ TEST(VSegmentServiceTest, OrdinaryPutSelectsConfiguredProfile) {
     const TenantId tenant = TenantId::Default();
     const std::string key = "profile-selected-object";
     const std::string partition_id =
-        std::to_string(cvm::KeySlot(tenant, key));
+        std::to_string(cvm::KeyToPartitionId(tenant, key));
     auto alternate = Profile();
     alternate.name = "alternate";
     PartitionPhysicalQuotaSnapshot quota;
@@ -3336,7 +3338,7 @@ TEST(BuildDiscoveredQuotaPlanTest, AcceptsExclusiveSegmentsAndReadsRealFacts) {
     EXPECT_EQ(request.segments[0].base_offset, 0u);
     EXPECT_EQ(request.segments[0].capacity, 4096u);
     // Partition 列表由 KV PT 生成（slot 数）。
-    EXPECT_EQ(request.partition_ids.size(), cvm::SlotCount());
+    EXPECT_EQ(request.partition_ids.size(), cvm::kPartitionCount);
     EXPECT_EQ(request.profile_specs.size(), 1u);
     EXPECT_EQ(request.profile_specs[0].member_count, 2u);
 }
@@ -3596,7 +3598,6 @@ TEST(BuildDiscoveredQuotaPlanTest, AutoMediumModeBuildsProfilePerMedium) {
     auto result = planner.Plan(request);
     ASSERT_EQ(result.error, ErrorCode::OK) << result.detail;
     // 每个 partition 有 2 个 quota（DRAM 一个、NVMe 一个）。
-    // quotas.size() == 2 * SlotCount()。
     EXPECT_EQ(result.snapshot.quotas.size(),
               request.partition_ids.size() * 2);
 }

@@ -143,6 +143,16 @@ struct ReplicateConfig {
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
 
+    // Permit replacing one best-effort memory replica with a NoF SSD replica.
+    struct_pack::compatible<bool, 5> allow_nof_ssd_fallback;
+
+    bool AllowsNofSsdFallback() const {
+        return allow_nof_ssd_fallback.value_or(false) && replica_num == 1 &&
+               nof_replica_num == 0 && dfs_replica_num == 0 &&
+               !prefer_alloc_in_same_node && preferred_segments.empty() &&
+               preferred_segment.empty();
+    }
+
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
                (!residency_affinity_ids ||

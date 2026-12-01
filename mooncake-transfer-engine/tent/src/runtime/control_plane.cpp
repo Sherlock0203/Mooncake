@@ -219,6 +219,7 @@ Status ControlClient::probeBootstrapUb(const std::string& server_addr,
 }
 #endif  // USE_UB
 
+#ifdef USE_UB
 void ControlClient::probeBootstrapUbAsync(
     const std::string& server_addr, const ub::ProbeBootstrapRequest& request,
     std::function<void(Status, ub::ProbeBootstrapResponse)> callback) {
@@ -241,6 +242,7 @@ void ControlClient::probeBootstrapUbAsync(
             callback(status, std::move(response));
         });
 }
+#endif  // USE_UB
 
 Status ControlClient::sendData(const std::string& server_addr,
                                uint64_t peer_mem_addr, void* local_mem_addr,

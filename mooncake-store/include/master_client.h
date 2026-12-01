@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <csignal>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -186,6 +187,12 @@ class MasterClient {
      * @param cluster_namespace Cluster namespace used to locate the snapshot.
      * @return ErrorCode indicating success/failure.
      */
+    ErrorCode ReloadRouteTable(bool serializable,
+                               EtcdRevisionId& read_revision);
+    ErrorCode ApplyRouteTable(std::string_view value, EtcdRevisionId revision);
+    EtcdRevisionId RouteRevision() const;
+    std::string RoutingNamespace() const;
+
     [[nodiscard]] ErrorCode LoadRoutingFromEtcd(
         const std::string& etcd_endpoints,
         const std::string& cluster_namespace);
@@ -1130,7 +1137,7 @@ class MasterClient {
 
     // Refreshes the previously configured CVM snapshot after a server reports
     // SLOT_NOT_OWNED. The caller remains responsible for a bounded retry.
-    [[nodiscard]] ErrorCode RefreshSubmasterRouting();
+    [[nodiscard]] ErrorCode RefreshSubmasterRouting(EtcdRevisionId previous);
 
     // Resolves a vsegment Partition to its owner. Decimal partition ids map
     // directly to the existing KV slot table; named partitions use the
@@ -1234,6 +1241,8 @@ class MasterClient {
     // KV partition routing table (slot -> submaster). Loaded from etcd.
     partition::PartitionRouter partition_router_;
     mutable std::mutex routing_config_mutex_;
+    std::condition_variable routing_changed_;
+    EtcdRevisionId route_revision_{0};
     std::string routing_cluster_namespace_;
     // Metrics for tracking RPC operations
     MasterClientMetric* metrics_;

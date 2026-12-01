@@ -15,11 +15,12 @@ class CvmServiceDelegate {
    public:
     virtual ~CvmServiceDelegate() = default;
 
-    // Called when this master becomes the stable primary owner of `slot`.
-    virtual void OnSlotAcquired(uint16_t slot) = 0;
+    // Called when this master becomes the stable primary owner of
+    // `partition_id`.
+    virtual void OnPartitionAcquired(uint16_t partition_id) = 0;
 
-    // Called when this master releases ownership of `slot`.
-    virtual void OnSlotReleased(uint16_t slot) = 0;
+    // Called when this master releases ownership of `partition_id`.
+    virtual void OnPartitionReleased(uint16_t partition_id) = 0;
 
     // Called when the CVM membership coordinator decides this master's role
     // should change (e.g. demoted to standby because the submaster quota is
