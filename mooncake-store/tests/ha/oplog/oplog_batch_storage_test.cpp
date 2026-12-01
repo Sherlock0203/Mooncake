@@ -18,6 +18,7 @@
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_types.h"
+#include "ha/oplog/partition_oplog_replica.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 
 namespace mooncake::test {
@@ -387,6 +388,127 @@ TEST(OpLogBatchStorageTest, AllowsBatchSnapshotControlKeys) {
     DurablePrefix prefix;
     EXPECT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
     EXPECT_EQ((DurablePrefix{.batch_id = 0, .last_seq = 0}), prefix);
+}
+
+TEST(PartitionOpLogReplicaTest,
+     MissingDurablePrefixWithRetainedBatchLosesHistory) {
+    FakeHaKvBackend backend;
+    const auto source = PartitionOpLogSourceId(7);
+    ASSERT_EQ(backend.Put(BuildBatchRecordKey("clusterA", 1, source),
+                          EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))),
+              ErrorCode::OK);
+    PartitionOpLogReplica replica("clusterA", 7, backend, nullptr);
+    EXPECT_EQ(replica.Restore("standby"), ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    EXPECT_TRUE(replica.history_lost());
+    EXPECT_FALSE(replica.caught_up());
+}
+
+TEST(PartitionOpLogReplicaTest, BackendFailureDoesNotReportHistoryLost) {
+    FakeHaKvBackend backend;
+    PartitionOpLogReplica replica("clusterA", 7, backend, nullptr);
+    backend.FailNextGet(ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(replica.Restore("standby"), ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_FALSE(replica.history_lost());
+    EXPECT_FALSE(replica.caught_up());
+    ASSERT_EQ(replica.Restore("standby"), ErrorCode::OK);
+    ASSERT_EQ(replica.Poll(), ErrorCode::OK);
+    EXPECT_FALSE(replica.history_lost());
+    EXPECT_TRUE(replica.caught_up());
+}
+
+TEST(PartitionOpLogReplicaTest, EmptyPartitionCanFollowThenDetectLostPrefix) {
+    FakeHaKvBackend backend;
+    const auto source = PartitionOpLogSourceId(7);
+    const auto prefix_key = BuildDurablePrefixKey("clusterA", source);
+    PartitionOpLogReplica replica("clusterA", 7, backend, nullptr);
+    ASSERT_EQ(replica.Restore("standby"), ErrorCode::OK);
+    ASSERT_EQ(replica.Poll(), ErrorCode::OK);
+    ASSERT_TRUE(replica.caught_up());
+
+    auto batch = MakeBatch(1, 1, 1);
+    batch.entries.front().op_type = OpType::REMOVE;
+    ASSERT_EQ(backend.Put(BuildBatchRecordKey("clusterA", 1, source),
+                          EncodeOpLogBatchRecord(batch)),
+              ErrorCode::OK);
+    ASSERT_EQ(backend.Put(prefix_key, EncodeDurablePrefix({1, 1})),
+              ErrorCode::OK);
+    ASSERT_EQ(replica.Poll(), ErrorCode::OK);
+    ASSERT_TRUE(replica.caught_up());
+    EXPECT_EQ(replica.cursor().batch_id, 1u);
+
+    ASSERT_EQ(backend.DeleteRange(prefix_key, prefix_key + '\0'),
+              ErrorCode::OK);
+    EXPECT_EQ(replica.Poll(), ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    EXPECT_TRUE(replica.history_lost());
+    EXPECT_FALSE(replica.caught_up());
+}
+
+TEST(PartitionOpLogReplicaTest, InvalidDurablePrefixReportsHistoryLost) {
+    FakeHaKvBackend backend;
+    const auto source = PartitionOpLogSourceId(7);
+    ASSERT_EQ(backend.Put(BuildDurablePrefixKey("clusterA", source), "{"),
+              ErrorCode::OK);
+    PartitionOpLogReplica replica("clusterA", 7, backend, nullptr);
+    EXPECT_EQ(replica.Restore("standby"), ErrorCode::DESERIALIZE_FAIL);
+    EXPECT_TRUE(replica.history_lost());
+    EXPECT_FALSE(replica.caught_up());
+}
+
+TEST(PartitionOpLogReplicaTest,
+     ColdCursorAtPrunedFloorCanAdoptAnEmptyPartition) {
+    FakeHaKvBackend backend;
+    constexpr auto kPartition = 7;
+    const auto source = PartitionOpLogSourceId(kPartition);
+    const auto cursor = EncodeDurablePrefix({4, 9});
+    ASSERT_EQ(backend.Put(BuildDurablePrefixKey("clusterA", source), cursor),
+              ErrorCode::OK);
+    ASSERT_EQ(backend.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                              "clusterA", source),
+                          "4"),
+              ErrorCode::OK);
+    ASSERT_EQ(
+        backend.Put(BuildPartitionColdStartKey("clusterA", kPartition), cursor),
+        ErrorCode::OK);
+    PartitionOpLogReplica replica("clusterA", kPartition, backend, nullptr);
+    ASSERT_EQ(replica.Restore("standby"), ErrorCode::OK);
+    ASSERT_EQ(replica.Poll(), ErrorCode::OK);
+    EXPECT_TRUE(replica.caught_up());
+    EXPECT_FALSE(replica.history_lost());
+    EXPECT_EQ(replica.cursor(), (DurablePrefix{4, 9}));
+}
+
+TEST(PartitionOpLogReplicaTest, RestoreRejectsColdCursorBelowCompactionFloor) {
+    FakeHaKvBackend backend;
+    constexpr auto kPartition = 7;
+    const auto source = PartitionOpLogSourceId(kPartition);
+    ASSERT_EQ(backend.Put(BuildDurablePrefixKey("clusterA", source),
+                          EncodeDurablePrefix({4, 9})),
+              ErrorCode::OK);
+    ASSERT_EQ(backend.Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                              "clusterA", source),
+                          "4"),
+              ErrorCode::OK);
+    ASSERT_EQ(backend.Put(BuildPartitionColdStartKey("clusterA", kPartition),
+                          EncodeDurablePrefix({3, 8})),
+              ErrorCode::OK);
+    PartitionOpLogReplica replica("clusterA", kPartition, backend, nullptr);
+    EXPECT_EQ(replica.Restore("standby"), ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    EXPECT_TRUE(replica.history_lost());
+    EXPECT_FALSE(replica.caught_up());
+}
+
+TEST(PartitionOpLogReplicaTest, FailedRestoreClearsPreviouslyReadyReplica) {
+    FakeHaKvBackend backend;
+    PartitionOpLogReplica replica("clusterA", 7, backend, nullptr);
+    ASSERT_EQ(replica.Restore("standby"), ErrorCode::OK);
+    ASSERT_EQ(replica.Poll(), ErrorCode::OK);
+    ASSERT_TRUE(replica.caught_up());
+
+    backend.FailNextGet(ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(replica.Restore("standby"), ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_FALSE(replica.caught_up());
+    EXPECT_FALSE(replica.history_lost());
+    EXPECT_EQ(replica.Poll(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
 
 TEST(OpLogBatchStorageTest, InitDurablePrefixFailsClosedWhenBatchesExist) {

@@ -402,12 +402,11 @@ class WrappedMasterService {
     // OpLog 流自恢复。Internal（supervisor 调用），NOT an RPC endpoint.
     tl::expected<bool, ErrorCode> TrySelfRecoverFromOpLog();
 
-    // 环互备领养物化（互备 1.4）：supervisor RingStandbyRuntime 在
-    // ring-adopt staging 期间的编排入口，三态语义见
-    // MasterService::AdoptMaterializeFromDeadOwner。Internal（supervisor
-    // 调用），NOT an RPC endpoint.
-    ErrorCode AdoptMaterializeFromDeadOwner(const std::string& source_id,
-                                            bool& stream_present);
+    // Called by the supervisor to install recovered partition metadata.
+    ErrorCode MaterializeCvmPartition(
+        uint32_t partition_id, uint64_t epoch,
+        const std::vector<StandbyObjectEntry>& objects,
+        const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments);
 
     // CVM slot ownership publishing, driven by the HA supervisor. These
     // forward to the wrapped MasterService (NOT RPC endpoints).
@@ -416,8 +415,8 @@ class WrappedMasterService {
     // vsegment auto-plan 重试策略注入（--vsegment_auto_plan flags 解析），
     // 转发给内部 MasterService（见 MasterService::SetVSegmentAutoPlanPolicy）。
     void SetVSegmentAutoPlanPolicy(const vsegment::VSegmentUserPolicy& policy);
-    ErrorCode StartSlotOwnerHeartbeat();
-    void StopSlotOwnerHeartbeat();
+    ErrorCode StartPartitionOwnerHeartbeat();
+    void StopPartitionOwnerHeartbeat();
 
     // CVM inter-master RPC lifecycle, driven by the HA supervisor (NOT an
     // RPC endpoint). Starts/stops the peer discovery + connection pools.
@@ -428,11 +427,13 @@ class WrappedMasterService {
     // ownership summary so peers can verify the inter-master channel.
     tl::expected<InterMasterHandshakeResponse, ErrorCode>
     InterMasterHandshake();
+    tl::expected<bool, ErrorCode> InterMasterEtcdOutage(
+        const std::string& cluster, const std::string& master_id);
 
     // Current number of CVM slots owned by this submaster (0 until the
     // ownership resolver has populated the local lookup). Forwarded to the
     // wrapped MasterService for use by periodic admin metrics reporting.
-    uint32_t GetOwnedSlotCount() const;
+    uint32_t GetOwnedPartitionCount() const;
 
     // One-line vsegment/psegment status summary (vsegment enabled state,
     // quota generation/profiles, installed partitions, vsegment count and
@@ -455,6 +456,12 @@ class WrappedMasterService {
         uint64_t slice_length, uint64_t replica_num,
         const std::vector<std::string>& preferred_segments,
         uint64_t allocation_token);
+    tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
+    InterMasterAllocateReplicasForEpoch(
+        const std::string& tenant_id, const std::string& key,
+        uint64_t slice_length, uint64_t replica_num,
+        const std::vector<std::string>& preferred_segments,
+        uint64_t allocation_token, uint64_t owner_epoch);
 
     // Frees the keepalive entry (and thus the handles) previously created
     // by InterMasterAllocateReplicas. Returns true when an entry existed.
@@ -486,26 +493,24 @@ class WrappedMasterService {
                            const std::string& tenant_id, uint64_t slice_length,
                            const ReplicateConfig& config);
 
-    // Inter-master slot-metadata migration (确定性哈希方案 §15.7，RPC 直传，
-    // 替代 etcd slot_meta 中转): the new slot owner pulls the object-metadata
-    // export from the previous owner. The previous owner keeps its local
-    // metadata until InterMasterAckSlotImported arrives.
-    tl::expected<SlotMetadataExport, ErrorCode> InterMasterExportSlot(
-        uint16_t slot, const std::string& requester_master_id);
+    // Keep the registered transport method names for mixed-version peers.
+    // The new owner pulls partition metadata from the previous owner.
+    tl::expected<PartitionMetadataExport, ErrorCode> InterMasterExportSlot(
+        uint16_t partition_id, const std::string& requester_master_id);
 
-    // New owner notifies the previous owner that `slot`'s metadata has been
-    // imported, so the previous owner can drop its local metadata (and clear
-    // the staged export). Returns true when a staged export existed.
+    // After installing the metadata, the new owner acknowledges the handoff.
+    // Returns true when the previous owner had an export staged.
     tl::expected<bool, ErrorCode> InterMasterAckSlotImported(
-        uint16_t slot, const std::string& importer_master_id);
+        uint16_t partition_id, const std::string& importer_master_id);
 
     // ----- 段级批量迁移（§16.19.2，P4 reshard）-----
 
-    // 源侧批量导出：[first_slot, last_slot] 闭区间内所有 slot 的元数据快照
-    // （staged 优先，缺失时即时构建——kMigrating 冻结写后快照稳定）。幂等：
-    // ack 前源不清数据，重复拉取返回相同内容。
-    tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
-    InterMasterExportSlotBatch(uint16_t first_slot, uint16_t last_slot,
+    // 源侧批量导出：[first_partition_id, last_partition_id] 闭区间内所有 slot
+    // 的元数据快照 （staged 优先，缺失时即时构建——kMigrating
+    // 冻结写后快照稳定）。幂等： ack 前源不清数据，重复拉取返回相同内容。
+    tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
+    InterMasterExportSlotBatch(uint16_t first_partition_id,
+                               uint16_t last_partition_id,
                                const std::string& requester_master_id);
 
     // 心跳交接专用的批量导出变体（slot 就绪加速）：未 staged 的 slot 仅在
@@ -513,15 +518,16 @@ class WrappedMasterService {
     // slot 缺席于响应（调用方对其走单 slot 路径重试）。新方法独立注册而非
     // 改既有签名——滚动升级期间旧 peer 无此方法，调用方收到 RPC 错误后
     // 回退单 slot 路径，兼容语义由调用方保证。
-    tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
-    InterMasterExportSlotBatchGated(uint16_t first_slot, uint16_t last_slot,
+    tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
+    InterMasterExportSlotBatchGated(uint16_t first_partition_id,
+                                    uint16_t last_partition_id,
                                     const std::string& requester_master_id);
 
     // 段级 ack：目标安装完成后通知源删除区间内全部本地元数据
-    // （DropSlotMetadataRange）。源未观察到归属已切走时返回
+    // （DropPartitionMetadataRange）。源未观察到归属已切走时返回
     // SLOT_MIGRATING（目标稍后重试，重发无损）。
     tl::expected<bool, ErrorCode> InterMasterAckSlotRangeImported(
-        uint16_t first_slot, uint16_t last_slot,
+        uint16_t first_partition_id, uint16_t last_partition_id,
         const std::string& importer_master_id);
 
     tl::expected<UUID, ErrorCode> CreateCopyTask(

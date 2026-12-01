@@ -254,12 +254,17 @@ bool DecodeChunkDescriptor(const Json::Value& root, uint64_t expected_index,
 }
 
 std::string BuildControlKey(const std::string& cluster_id,
-                            std::string_view name) {
+                            std::string_view name, std::string_view source_id) {
     std::string normalized = cluster_id;
     if (!NormalizeAndValidateClusterId(normalized) || normalized.empty()) {
         return {};
     }
-    return "/oplog/" + normalized + "/snapshot/" + std::string(name);
+    std::string root = "/oplog/" + normalized;
+    if (!source_id.empty()) {
+        root += "/";
+        root += source_id;
+    }
+    return root + "/snapshot/" + std::string(name);
 }
 
 std::string BuildArtifactPrefix(const std::string& snapshot_root,
@@ -275,7 +280,10 @@ std::string BuildArtifactPrefix(const std::string& snapshot_root,
     if (normalized.empty()) {
         return {};
     }
-    return normalized + "/batch-oplog/" + std::string(snapshot_id) + "/";
+    const bool partition = normalized.ends_with("/snapshots") &&
+                           normalized.find("/p/") != std::string::npos;
+    const auto separator = partition ? "/" : "/batch-oplog/";
+    return normalized + separator + std::string(snapshot_id) + "/";
 }
 
 }  // namespace
@@ -449,30 +457,39 @@ std::string BuildBatchOpLogSnapshotId(uint64_t last_included_batch_id,
            std::to_string(maintenance_lease_id);
 }
 
-std::string BuildBatchOpLogSnapshotRoot(const std::string& cluster_id) {
+std::string BuildBatchOpLogSnapshotRoot(const std::string& cluster_id,
+                                        std::string_view source_id) {
     std::string normalized = cluster_id;
     if (!NormalizeAndValidateClusterId(normalized) || normalized.empty()) {
         return {};
     }
-    return "mooncake_master_snapshot/" + normalized;
+    std::string root = "mooncake_master_snapshot/" + normalized;
+    if (!source_id.empty()) {
+        root += "/";
+        root += source_id;
+        root += "/snapshots";
+    }
+    return root;
 }
 
-std::string BuildBatchOpLogSnapshotMaintenanceKey(
-    const std::string& cluster_id) {
-    return BuildControlKey(cluster_id, "maintenance");
+std::string BuildBatchOpLogSnapshotMaintenanceKey(const std::string& cluster_id,
+                                                  std::string_view source_id) {
+    return BuildControlKey(cluster_id, "maintenance", source_id);
 }
 
-std::string BuildBatchOpLogSnapshotLatestKey(const std::string& cluster_id) {
-    return BuildControlKey(cluster_id, "latest");
+std::string BuildBatchOpLogSnapshotLatestKey(const std::string& cluster_id,
+                                             std::string_view source_id) {
+    return BuildControlKey(cluster_id, "latest", source_id);
 }
 
-std::string BuildBatchOpLogSnapshotFallbackKey(const std::string& cluster_id) {
-    return BuildControlKey(cluster_id, "fallback");
+std::string BuildBatchOpLogSnapshotFallbackKey(const std::string& cluster_id,
+                                               std::string_view source_id) {
+    return BuildControlKey(cluster_id, "fallback", source_id);
 }
 
 std::string BuildBatchOpLogSnapshotCompactionFloorKey(
-    const std::string& cluster_id) {
-    return BuildControlKey(cluster_id, "compaction_floor");
+    const std::string& cluster_id, std::string_view source_id) {
+    return BuildControlKey(cluster_id, "compaction_floor", source_id);
 }
 
 std::string BuildBatchOpLogSnapshotArtifactPrefix(

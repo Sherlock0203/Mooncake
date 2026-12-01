@@ -100,6 +100,9 @@ struct OpLogEntry {
     std::string payload;
     uint32_t checksum{0};
     uint32_t prefix_hash{0};
+    // Local enqueue fence. These fields are omitted by the batch codec.
+    uint32_t cvm_partition_id{UINT32_MAX};
+    uint64_t cvm_owner_epoch{0};
 };
 
 // ---------------------------------------------------------------------------

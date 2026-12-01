@@ -30,11 +30,13 @@ bool VerifyObject(SnapshotObjectStore& store, const std::string& key,
 BatchOpLogSnapshotGc::BatchOpLogSnapshotGc(HaKvBackend& backend,
                                            SnapshotObjectStore& store,
                                            std::string cluster_id,
-                                           std::string snapshot_root)
+                                           std::string snapshot_root,
+                                           std::string source_id)
     : backend_(backend),
       store_(store),
       cluster_(std::move(cluster_id)),
-      root_(std::move(snapshot_root)) {}
+      root_(std::move(snapshot_root)),
+      source_id_(std::move(source_id)) {}
 
 ErrorCode BatchOpLogSnapshotGc::Run(
     const SnapshotMaintenanceLease& lease, std::string_view published,
@@ -53,9 +55,9 @@ ErrorCode BatchOpLogSnapshotGc::Run(
 
     std::unordered_set<std::string> protected_prefixes;
     const std::string latest_key =
-        ha::BuildBatchOpLogSnapshotLatestKey(cluster_);
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_, source_id_);
     const std::string fallback_key =
-        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_);
+        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_, source_id_);
 
     // Phase 1: validate pointer state and every referenced artifact.
     for (const auto& key : {latest_key, fallback_key}) {
@@ -140,7 +142,8 @@ ErrorCode BatchOpLogSnapshotGc::Run(
     // Phase 2: derive candidate attempt prefixes from the batch-oplog root.
     if (!lease.IsHeld() || (cancelled && cancelled()))
         return ErrorCode::ETCD_TRANSACTION_FAIL;
-    const std::string namespace_prefix = root_ + "/batch-oplog/";
+    const std::string namespace_prefix =
+        root_ + (source_id_.empty() ? "/batch-oplog/" : "/");
     std::vector<std::string> objects;
     if (!store_.ListObjectsWithPrefix(namespace_prefix, objects))
         return ErrorCode::INTERNAL_ERROR;

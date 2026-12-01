@@ -1483,8 +1483,10 @@ class Client {
     std::mutex routing_load_mutex_;
     std::thread leader_monitor_thread_;
     std::atomic<bool> leader_monitor_running_{false};
-    std::thread routing_refresh_thread_;
-    std::atomic<bool> routing_refresh_running_{false};
+    std::mutex route_watch_mutex_;
+    std::condition_variable route_watch_cv_;
+    std::thread route_watch_thread_;
+    bool route_watch_running_{false};
     std::thread storage_heartbeat_thread_;
     std::atomic<bool> storage_heartbeat_running_{false};
     std::thread task_poll_thread_;
@@ -1501,7 +1503,7 @@ class Client {
     ErrorCode ConnectToCvmSubmasters(const std::string& etcd_endpoints);
     void LoadPartitionRouting();
     void TryLoadRoutingOnce();
-    void RoutingRefreshThreadMain();
+    void RouteWatchLoop();
     void LeaderMonitorThreadMain();
     void StorageHeartbeatThreadMain();
     // CVM 多 submaster：向所有 primary submaster 定向 Ping（不切换当前连接），

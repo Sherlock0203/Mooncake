@@ -1,5 +1,7 @@
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
 
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -174,10 +176,11 @@ void CopyRegistry(const StandbySegmentRegistry& source,
 
 AttemptResult ReplaySuffix(const std::string& cluster_id, HaKvBackend& backend,
                            OpLogApplier& applier, const DurablePrefix* baseline,
-                           const std::function<bool()>& cancelled) {
+                           const std::function<bool()>& cancelled,
+                           const std::string& source_id) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Replay);
-    OpLogBatchStandbyReader reader(cluster_id, backend, applier);
+    OpLogBatchStandbyReader reader(cluster_id, backend, applier, source_id);
     const DurablePrefix start =
         baseline == nullptr ? DurablePrefix{} : *baseline;
     if (reader.SetBaselineCursor(start) != ErrorCode::OK) {
@@ -186,11 +189,25 @@ AttemptResult ReplaySuffix(const std::string& cluster_id, HaKvBackend& backend,
 
     HAMetricManager::instance().update_snapshot_runtime(
         [](auto& metrics) { metrics.suffix_batches = 0; });
+    std::optional<std::chrono::steady_clock::time_point> suffix_wait_since;
     for (;;) {
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
         }
-        auto poll = reader.PollOnce();
+        const auto now = std::chrono::steady_clock::now();
+        const bool serializable =
+            !source_id.empty() &&
+            (!suffix_wait_since ||
+             now - *suffix_wait_since < std::chrono::seconds(2));
+        auto poll = reader.PollOnce(1024, serializable);
+        if (poll.disposition ==
+            OpLogBatchStandbyPollDisposition::WAITING_FOR_SUFFIX) {
+            if (!suffix_wait_since) {
+                suffix_wait_since = now;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
         HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
             metrics.suffix_batches += poll.applied_batches;
             if (poll.durable_prefix_present)
@@ -211,6 +228,10 @@ AttemptResult ReplaySuffix(const std::string& cluster_id, HaKvBackend& backend,
         }
         const uint64_t applied = applier.GetExpectedSequenceId() - 1;
         if (applied == poll.durable_prefix.last_seq) {
+            const auto cursor = reader.GetLastAppliedDurablePrefix();
+            if (!cursor || *cursor != poll.durable_prefix) {
+                return Invalid(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+            }
             metric_timer.error = 0;
             return {AttemptDisposition::kSuccess,
                     ErrorCode::OK,
@@ -228,7 +249,7 @@ AttemptResult RestorePointer(
     SnapshotObjectStore& object_store, const std::string& snapshot_root,
     std::string_view pointer_bytes, StandbyMetadataStore& metadata,
     StandbySegmentRegistry& registry, OpLogApplier* supplied_applier,
-    const std::function<bool()>& cancelled) {
+    const std::function<bool()>& cancelled, const std::string& source_id) {
     if (cancelled && cancelled()) return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
     auto decoded_descriptor =
         ha::DecodeBatchOpLogSnapshotDescriptor(pointer_bytes);
@@ -413,8 +434,8 @@ AttemptResult RestorePointer(
     AttemptResult suffix;
     {
         ScopedVSegmentReplay vsegment_replay(*applier, vsegment_states);
-        suffix =
-            ReplaySuffix(cluster_id, backend, *applier, &baseline, cancelled);
+        suffix = ReplaySuffix(cluster_id, backend, *applier, &baseline,
+                              cancelled, source_id);
     }
     if (suffix.disposition != AttemptDisposition::kSuccess) {
         return suffix;
@@ -457,7 +478,8 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
                                    StandbyMetadataStore& metadata,
                                    StandbySegmentRegistry& registry,
                                    OpLogApplier* supplied_applier,
-                                   const std::function<bool()>& cancelled) {
+                                   const std::function<bool()>& cancelled,
+                                   const std::string& source_id) {
     if (cancelled && cancelled()) return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
     std::unique_ptr<OpLogApplier> owned_applier;
     OpLogApplier* applier = supplied_applier;
@@ -467,7 +489,7 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
     }
     applier->Recover(0);
     applier->LoadSegmentRegistry({});
-    OpLogBatchStorage storage(cluster_id, backend);
+    OpLogBatchStorage storage(cluster_id, backend, source_id);
     DurablePrefix durable_prefix;
     const ErrorCode init_error = storage.InitDurablePrefix(durable_prefix);
     if (init_error != ErrorCode::OK) {
@@ -478,7 +500,8 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
     AttemptResult replay;
     {
         ScopedVSegmentReplay vsegment_replay(*applier, vsegment_states);
-        replay = ReplaySuffix(cluster_id, backend, *applier, nullptr, cancelled);
+        replay = ReplaySuffix(cluster_id, backend, *applier, nullptr, cancelled,
+                              source_id);
     }
     if (replay.disposition != AttemptDisposition::kSuccess) {
         return replay;
@@ -499,11 +522,13 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
 
 BatchOpLogSnapshotProvider::BatchOpLogSnapshotProvider(
     std::string cluster_id, HaKvBackend& backend,
-    SnapshotObjectStore& object_store, std::string snapshot_root)
+    SnapshotObjectStore& object_store, std::string snapshot_root,
+    std::string source_id)
     : cluster_id_(std::move(cluster_id)),
       backend_(backend),
       object_store_(object_store),
-      snapshot_root_(std::move(snapshot_root)) {}
+      snapshot_root_(std::move(snapshot_root)),
+      source_id_(std::move(source_id)) {}
 
 tl::expected<BatchOpLogSnapshotRestoreResult, ErrorCode>
 BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
@@ -519,7 +544,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         snapshot_root_.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    OpLogBatchStorage storage(cluster_id_, backend_);
+    OpLogBatchStorage storage(cluster_id_, backend_, source_id_);
     uint64_t floor = 0;
     const auto floor_error = storage.ReadCompactionFloor(floor);
     if (floor_error != ErrorCode::OK &&
@@ -534,16 +559,17 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         });
     }
 
+    ErrorCode infrastructure_error = ErrorCode::OK;
     for (const std::string& pointer_key :
-         {ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
-          ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_)}) {
+         {ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_, source_id_),
+          ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_)}) {
         if (cancelled && cancelled())
             return tl::make_unexpected(ErrorCode::ETCD_CTX_CANCELLED);
         std::string pointer_bytes;
         const ErrorCode pointer_error =
             backend_.Get(pointer_key, pointer_bytes);
-        const bool latest =
-            pointer_key == ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
+        const bool latest = pointer_key == ha::BuildBatchOpLogSnapshotLatestKey(
+                                               cluster_id_, source_id_);
         if (pointer_error == ErrorCode::ETCD_KEY_NOT_EXIST) {
             HAMetricManager::instance().update_snapshot_runtime(
                 [&](auto& metrics) {
@@ -555,7 +581,10 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
             continue;
         }
         if (pointer_error != ErrorCode::OK) {
-            return tl::make_unexpected(pointer_error);
+            if (infrastructure_error == ErrorCode::OK) {
+                infrastructure_error = pointer_error;
+            }
+            continue;
         }
 
         auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(pointer_bytes);
@@ -573,7 +602,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         }
         auto attempt = RestorePointer(cluster_id_, backend_, object_store_,
                                       snapshot_root_, pointer_bytes, metadata,
-                                      registry, applier, cancelled);
+                                      registry, applier, cancelled, source_id_);
         if (attempt.disposition == AttemptDisposition::kSuccess) {
             return metric_timer.Success(attempt.value);
         }
@@ -583,20 +612,30 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
             applier->Recover(0);
             applier->LoadSegmentRegistry({});
         }
-        if (attempt.disposition == AttemptDisposition::kInfrastructure) {
-            return tl::make_unexpected(attempt.error);
+        if (attempt.disposition == AttemptDisposition::kInfrastructure &&
+            infrastructure_error == ErrorCode::OK) {
+            infrastructure_error = attempt.error;
         }
     }
 
-    if (minimum_snapshot_batch != 0) {
-        return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    if (cancelled && cancelled()) {
+        return tl::make_unexpected(ErrorCode::ETCD_CTX_CANCELLED);
     }
-    auto full_replay = RestoreCompleteOpLog(cluster_id_, backend_, metadata,
-                                            registry, applier, cancelled);
+    if (minimum_snapshot_batch != 0) {
+        return tl::make_unexpected(infrastructure_error == ErrorCode::OK
+                                       ? ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+                                       : infrastructure_error);
+    }
+    auto full_replay =
+        RestoreCompleteOpLog(cluster_id_, backend_, metadata, registry, applier,
+                             cancelled, source_id_);
     if (full_replay.disposition != AttemptDisposition::kSuccess) {
         metadata.Clear();
         registry.Clear();
-        return tl::make_unexpected(full_replay.error);
+        // An unreachable snapshot is not evidence that recovery is impossible.
+        return tl::make_unexpected(infrastructure_error == ErrorCode::OK
+                                       ? full_replay.error
+                                       : infrastructure_error);
     }
     return metric_timer.Success(full_replay.value);
 }

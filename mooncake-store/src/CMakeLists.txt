@@ -15,6 +15,9 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     config/rpc_timeout_config.cpp
     config/replica_selection_config.cpp
     config/store_cluster_identity_config.cpp
+    # cvm/cvm_controller.cpp resolves the host identity of every submaster, so
+    # both the master and the client need this implementation.
+    config/client_host_identity_config.cpp
     storage/distributed/distributed_storage_backend.cpp
     storage/distributed/object_storage_backend.cpp
     storage/distributed/posix_fs_adapter.cpp
@@ -26,8 +29,8 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     # objects) reference these, so they are compiled once here.
     cvm/etcd_view_store.cpp
     cvm/cvm_controller.cpp
-    cvm/slot_owner_heartbeat.cpp
-    cvm/slot_migrator.cpp
+    cvm/partition_owner_heartbeat.cpp
+    cvm/partition_migrator.cpp
     cvm/cvm_http_server.cpp
     cvm/inter_master_rpc.cpp
     partition/partition_router.cpp
@@ -132,6 +135,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/oplog/oplog_types.cpp
     ha/oplog/oplog_batch_codec.cpp
     ha/oplog/oplog_batch_storage.cpp
+    ha/oplog/partition_oplog_replica.cpp
     ha/oplog/oplog_batch_standby_reader.cpp
     ha/oplog/oplog_batch_types.cpp
     ha/oplog/ordered_oplog_writer.cpp
@@ -180,7 +184,6 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     shm_helper.cpp
     config/shm_spdk_registration_config.cpp
     file_storage.cpp
-    config/client_host_identity_config.cpp
     ssd_prefetcher.cpp
     config/client_metric_config.cpp
     config/client_object_checksum_config.cpp
@@ -726,6 +729,7 @@ set_target_properties(mooncake_store_shared_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mooncake_store_shared_objects
                            PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS}
+                                   ${CMAKE_CURRENT_SOURCE_DIR}
                                    ${MOONCAKE_STORE_SPDIAG_DEF_DIR})
 target_link_libraries(
   mooncake_store_shared_objects

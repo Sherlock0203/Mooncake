@@ -103,6 +103,30 @@ class HAMetricManager {
         uint64_t lease_lost_total{0};
         SnapshotSkipReason skip_reason{SnapshotSkipReason::Disabled};
     };
+    struct SubmasterRuntime {
+        bool enabled{false};
+        uint64_t cold_starts{0};
+        uint64_t cold_start_blocked{0};
+        uint64_t live_standby_copies{0};
+        uint64_t expected_standby_copies{0};
+        uint64_t under_replicated_partitions{0};
+        bool rebalance_paused_for_coverage{false};
+        uint64_t snapshot_retry_exhausted{0};
+        uint64_t snapshot_jobs_expired{0};
+        uint64_t snapshot_degraded_partitions{0};
+        uint64_t prune_backlog_batches{0};
+        uint64_t assignments{0};
+        uint64_t expected_assignments{0};
+        uint64_t handoffs_ready{0};
+        uint64_t handoff_duration_ms{0};
+        uint64_t handoffs_overdue{0};
+    };
+    template <typename Update>
+    void update_submaster_runtime(Update&& update) {
+        std::lock_guard<std::mutex> lock(snapshot_runtime_mutex_);
+        update(submaster_runtime_);
+    }
+
     struct SnapshotOperationStats {
         uint64_t total{0};
         uint64_t errors{0};
@@ -370,6 +394,7 @@ class HAMetricManager {
 
     mutable std::mutex snapshot_runtime_mutex_;
     SnapshotRuntime snapshot_runtime_;
+    SubmasterRuntime submaster_runtime_;
     std::array<SnapshotOperationStats,
                static_cast<size_t>(SnapshotOperation::Count)>
         snapshot_operations_{};

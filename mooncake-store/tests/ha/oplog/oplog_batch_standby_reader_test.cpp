@@ -7,6 +7,7 @@
 #include <functional>
 #include <string_view>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ha/kv/ha_kv_backend.h"
@@ -61,6 +62,17 @@ class FakeHaKvBackend : public HaKvBackend {
         }
         return ErrorCode::OK;
     }
+    ErrorCode RangeSerializable(std::string_view begin_key,
+                                std::string_view end_key, size_t limit,
+                                std::vector<KvPair>& kvs) override {
+        const auto error = Range(begin_key, end_key, limit, kvs);
+        if (hide_serializable_suffix && !kvs.empty()) {
+            kvs.pop_back();
+        }
+        return error;
+    }
+
+    bool hide_serializable_suffix{false};
     bool SupportsTxn() const override { return true; }
     ErrorCode Txn(const KvTxn&) override { return ErrorCode::OK; }
 
@@ -103,6 +115,33 @@ OpLogBatchRecord MakeBatch(uint64_t batch_id, uint64_t first_seq,
 }
 
 }  // namespace
+
+TEST(OpLogBatchStandbyReaderTest, LaggingRangeKeepsCursorUntilStrongRead) {
+    FakeHaKvBackend backend;
+    const auto source = PartitionOpLogSourceId(7);
+    backend.Put(BuildDurablePrefixKey("clusterA", source),
+                EncodeDurablePrefix({.batch_id = 2, .last_seq = 2}));
+    for (uint64_t id = 1; id <= 2; ++id) {
+        backend.Put(BuildBatchRecordKey("clusterA", id, source),
+                    EncodeOpLogBatchRecord(MakeBatch(id, id, id)));
+    }
+    backend.hide_serializable_suffix = true;
+    MockMetadataStore metadata;
+    OpLogApplier applier(&metadata, "clusterA");
+    OpLogBatchStandbyReader reader("clusterA", backend, applier, source);
+    ASSERT_EQ(reader.SetBaselineCursor({}), ErrorCode::OK);
+
+    const auto first = reader.PollOnce(64, true);
+    EXPECT_EQ(first.disposition,
+              OpLogBatchStandbyPollDisposition::WAITING_FOR_SUFFIX);
+    ASSERT_TRUE(reader.GetLastAppliedDurablePrefix());
+    EXPECT_EQ(reader.GetLastAppliedDurablePrefix()->batch_id, 1u);
+
+    const auto rechecked = reader.PollOnce(64);
+    ASSERT_EQ(rechecked.disposition, OpLogBatchStandbyPollDisposition::OK);
+    ASSERT_TRUE(reader.GetLastAppliedDurablePrefix());
+    EXPECT_EQ(reader.GetLastAppliedDurablePrefix()->batch_id, 2u);
+}
 
 TEST(OpLogBatchStandbyReaderTest, CompactionFloorBoundariesAndDeletion) {
     FakeHaKvBackend backend;
@@ -206,6 +245,72 @@ TEST(OpLogBatchStandbyReaderTest, MissingPrefixWaitsWithoutLegacyFallback) {
     EXPECT_FALSE(result.durable_prefix_present);
     EXPECT_EQ(0u, result.applied_entries);
     EXPECT_EQ(1u, applier.GetExpectedSequenceId());
+}
+
+TEST(OpLogBatchStandbyReaderTest, EmptyBaselineWaitsOnlyForUncreatedPrefix) {
+    for (const bool prefix_present : {false, true}) {
+        SCOPED_TRACE(prefix_present);
+        FakeHaKvBackend backend;
+        MockMetadataStore metadata;
+        OpLogApplier applier(&metadata, "clusterA");
+        OpLogBatchStandbyReader reader("clusterA", backend, applier,
+                                       PartitionOpLogSourceId(7));
+        ASSERT_EQ(reader.SetBaselineCursor({}, prefix_present), ErrorCode::OK);
+
+        const auto result = reader.PollOnce();
+        EXPECT_FALSE(result.durable_prefix_present);
+        EXPECT_EQ(result.disposition,
+                  prefix_present ? OpLogBatchStandbyPollDisposition::FATAL
+                                 : OpLogBatchStandbyPollDisposition::OK);
+        EXPECT_EQ(result.error, prefix_present
+                                    ? ErrorCode::INCOMPLETE_OPLOG_CATCH_UP
+                                    : ErrorCode::OK);
+    }
+}
+
+TEST(OpLogBatchStandbyReaderTest, UncreatedPrefixCannotSeedNonEmptyCursor) {
+    FakeHaKvBackend backend;
+    MockMetadataStore metadata;
+    OpLogApplier applier(&metadata, "clusterA");
+    applier.Recover(3);
+    OpLogBatchStandbyReader reader("clusterA", backend, applier,
+                                   PartitionOpLogSourceId(7));
+
+    EXPECT_EQ(
+        reader.SetBaselineCursor({1, 3}, /*durable_prefix_present=*/false),
+        ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    EXPECT_EQ(reader.SetBaselineCursor({0, 3}),
+              ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    EXPECT_FALSE(reader.GetLastAppliedDurablePrefix().has_value());
+    EXPECT_EQ(applier.GetExpectedSequenceId(), 4u);
+}
+
+TEST(OpLogBatchStandbyReaderTest, EmptyPartitionRequiresFirstBatchAndSequence) {
+    const auto source = PartitionOpLogSourceId(7);
+    for (const auto& [batch_id, sequence] :
+         {std::pair<uint64_t, uint64_t>{2, 1}, {1, 2}}) {
+        SCOPED_TRACE(batch_id);
+        FakeHaKvBackend backend;
+        MockMetadataStore metadata;
+        OpLogApplier applier(&metadata, "clusterA");
+        OpLogBatchStandbyReader reader("clusterA", backend, applier, source);
+        ASSERT_EQ(
+            reader.SetBaselineCursor({}, /*durable_prefix_present=*/false),
+            ErrorCode::OK);
+        ASSERT_EQ(backend.Put(BuildDurablePrefixKey("clusterA", source),
+                              EncodeDurablePrefix({batch_id, sequence})),
+                  ErrorCode::OK);
+        ASSERT_EQ(backend.Put(BuildBatchRecordKey("clusterA", batch_id, source),
+                              EncodeOpLogBatchRecord(
+                                  MakeBatch(batch_id, sequence, sequence))),
+                  ErrorCode::OK);
+
+        const auto result = reader.PollOnce();
+        EXPECT_EQ(result.disposition, OpLogBatchStandbyPollDisposition::FATAL);
+        EXPECT_EQ(result.error, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+        EXPECT_EQ(result.applied_entries, 0u);
+        EXPECT_EQ(applier.GetExpectedSequenceId(), 1u);
+    }
 }
 
 TEST(OpLogBatchStandbyReaderTest, ResumesAfterSnapshotBatchCursor) {

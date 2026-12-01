@@ -44,9 +44,12 @@ bool ValidateOpLogBatchClusterId(const std::string& cluster_id,
                                  std::string* reason = nullptr);
 
 std::string FormatOpLogBatchId(uint64_t batch_id);
+inline std::string PartitionOpLogSourceId(uint32_t partition_id) {
+    return "p/" + std::to_string(partition_id);
+}
 
-// source_id is the stable master id of the submaster that owns this OpLog
-// stream. When empty, the legacy cluster-level (single-source) layout is used:
+// The submaster source identifies a partition independently of its owner.
+// An empty source keeps the single-master layout:
 //   /oplog/<cluster_id>/durable_prefix
 //   /oplog/<cluster_id>/batches/<batch_id>
 // When non-empty, the per-source layout is used:
@@ -59,6 +62,12 @@ std::string BuildDurablePrefixKey(
 BatchRecordRange BuildBatchRecordRange(
     const std::string& cluster_id, uint64_t after_batch_id,
     const std::string& source_id = std::string());
+inline std::string BuildPartitionColdStartKey(const std::string& cluster_id,
+                                              uint32_t partition_id) {
+    return "/oplog/" + cluster_id + "/" + PartitionOpLogSourceId(partition_id) +
+           "/snapshot/cold_start";
+}
+
 std::string BuildProducerViewKey(
     const std::string& cluster_id, const std::string& source_id = std::string());
 

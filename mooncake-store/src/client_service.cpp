@@ -47,6 +47,7 @@
 #include "config.h"
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "cvm/cvm_keys.h"
+#include "random.h"
 #include "cvm/cvm_types.h"
 #include "cvm/etcd_view_store.h"
 #include "etcd_helper.h"
@@ -537,9 +538,13 @@ Client::~Client() {
         leader_monitor_thread_.join();
     }
 
-    routing_refresh_running_ = false;
-    if (routing_refresh_thread_.joinable()) {
-        routing_refresh_thread_.join();
+    {
+        std::lock_guard<std::mutex> lock(route_watch_mutex_);
+        route_watch_running_ = false;
+    }
+    route_watch_cv_.notify_all();
+    if (route_watch_thread_.joinable()) {
+        route_watch_thread_.join();
     }
 
     {
@@ -991,6 +996,10 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
 
     ErrorCode Client::ConnectToCvmSubmasters(
         const std::string& etcd_endpoints) {
+        if (master_client_.RoutingNamespace().empty()) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(randomUniform(0, 2000)));
+        }
         ErrorCode err = EtcdHelper::ConnectToEtcdStoreClient(etcd_endpoints);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "ConnectToCvmSubmasters: failed to connect etcd: "
@@ -1003,20 +1012,28 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         const std::string cvm_root(std::string(mooncake::cvm::kCvmRootPrefix));
         const std::string cvm_root_end = mooncake::cvm::PrefixEnd(cvm_root);
         const std::string masters_suffix("/masters/");
-        std::string json;
-        EtcdRevisionId revision = 0;
-        err = EtcdHelper::GetRangeAsJson(
-            cvm_root.data(), cvm_root.size(), cvm_root_end.data(),
-            cvm_root_end.size(), 0 /* no limit */, json, revision);
-        if (err != ErrorCode::OK) {
-            LOG(ERROR)
-                << "ConnectToCvmSubmasters: failed to scan /cvm/ prefix: "
-                << err;
-            return err;
-        }
-
+        const std::string route_suffix("/route_table");
         std::set<std::string> namespaces;
+        bool subscribed = false;
         {
+            std::lock_guard<std::mutex> lock(route_watch_mutex_);
+            subscribed = route_watch_running_;
+        }
+        const auto configured_namespace = master_client_.RoutingNamespace();
+        if (subscribed && !configured_namespace.empty()) {
+            namespaces.insert(configured_namespace);
+        } else {
+            std::string json;
+            EtcdRevisionId revision = 0;
+            err = EtcdHelper::GetRangeAsJson(
+                cvm_root.data(), cvm_root.size(), cvm_root_end.data(),
+                cvm_root_end.size(), 0, json, revision);
+            if (err != ErrorCode::OK) {
+                LOG(ERROR)
+                    << "ConnectToCvmSubmasters: cannot discover namespaces: "
+                    << err;
+                return err;
+            }
             Json::Value root;
             Json::CharReaderBuilder reader;
             std::string errors;
@@ -1040,11 +1057,14 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                 const size_t masters_pos = key.find(masters_suffix, ns_begin);
                 // Key layout: /cvm/<ns>/masters/<master_id>. Reject namespaces
                 // containing '/' (not a valid masters key).
-                if (masters_pos == std::string::npos ||
-                    key.find('/', ns_begin) != masters_pos) {
-                    continue;
+                const size_t route_pos = key.ends_with(route_suffix)
+                                             ? key.size() - route_suffix.size()
+                                             : std::string::npos;
+                const size_t end = std::min(masters_pos, route_pos);
+                if (end != std::string::npos &&
+                    key.find('/', ns_begin) == end) {
+                    namespaces.insert(key.substr(ns_begin, end - ns_begin));
                 }
-                namespaces.insert(key.substr(ns_begin, masters_pos - ns_begin));
             }
         }
         if (namespaces.empty()) {
@@ -1067,6 +1087,33 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         // CvmController first-come-first-served ranking. Fall back to standbys
         // only if no primary is reachable, so the client can still bootstrap.
         for (const auto& ns : namespaces) {
+            if (master_client_.LoadRoutingFromEtcd(etcd_endpoints, ns) ==
+                    ErrorCode::OK &&
+                master_client_.RouteRevision() > 0) {
+                auto addresses = master_client_.GetSubmasterAddresses();
+                for (const auto& address : addresses) {
+                    if (master_client_.Connect(address) != ErrorCode::OK) {
+                        continue;
+                    }
+                    cvm_cluster_namespace_ = ns;
+                    {
+                        std::lock_guard<std::mutex> lock(
+                            cvm_submaster_addresses_mutex_);
+                        cvm_submaster_addresses_ = addresses;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(leader_switch_mutex_);
+                        current_master_view_.reset();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(routing_load_mutex_);
+                        cluster_id_ = ns;
+                    }
+                    last_ping_success_.store(true);
+                    return ErrorCode::OK;
+                }
+                continue;
+            }
             std::vector<cvm::MasterRegistration> masters;
             ViewVersionId version = 0;
             err = cvm::EtcdViewStore::LoadAllMasters(ns, masters, version);
@@ -1161,28 +1208,17 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
     }
 
     void Client::LoadPartitionRouting() {
-        // Routing is only meaningful in HA mode where etcd is available.
-        if (etcd_connstring_.empty()) {
-            LOG(INFO) << "LoadPartitionRouting skipped: non-HA mode (no etcd "
-                         "endpoints)";
+        if (etcd_connstring_.empty() || cvm_cluster_namespace_.empty()) {
             return;
         }
-        LOG(INFO) << "LoadPartitionRouting: etcd_endpoints=["
-                  << etcd_connstring_ << "]";
-
-        // First attempt (best effort). A failure here must not fail client
-        // startup; the refresh loop started below keeps retrying until it
-        // succeeds.
-        TryLoadRoutingOnce();
-
-        // Start the periodic refresh/retry loop unconditionally in HA mode, so
-        // a first-attempt failure (etcd temporarily unavailable, GetFsdir
-        // hiccup) is retried on the next cycle instead of leaving the client
-        // permanently in single-master fallback.
-        if (!routing_refresh_running_.exchange(true)) {
-            routing_refresh_thread_ =
-                std::thread([this]() { this->RoutingRefreshThreadMain(); });
+        {
+            std::lock_guard<std::mutex> lock(route_watch_mutex_);
+            route_watch_running_ = true;
         }
+
+        TryLoadRoutingOnce();
+        RefreshSubmasterAddresses();
+        route_watch_thread_ = std::thread([this] { RouteWatchLoop(); });
     }
 
     void Client::TryLoadRoutingOnce() {
@@ -1243,19 +1279,138 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
                   << cluster_id;
     }
 
-    void Client::RoutingRefreshThreadMain() {
-        // Refresh cadence aligned with SlotOwnerHeartbeat (5s) and
-        // CvmController role reconciliation (5s). Slot migration is a
-        // low-frequency event, so a fixed sleep (rather than a fast poll) keeps
-        // steady-state etcd load low while still picking up changes promptly.
-        constexpr auto kRefreshInterval = std::chrono::milliseconds(5000);
+    void Client::RouteWatchLoop() {
+        using Clock = std::chrono::steady_clock;
+        using namespace std::chrono;
+        const auto ns = master_client_.RoutingNamespace();
+        if (ns.empty()) {
+            return;
+        }
+        const auto key = cvm::RouteTableKey(ns);
+        static std::atomic<uint64_t> next_watch_id{0};
+        const auto handle =
+            "route-watch-" + std::to_string(next_watch_id.fetch_add(1));
+        struct WatchState {
+            Client& client;
+            EtcdRevisionId cursor{0};
+            Clock::time_point last_activity{Clock::now()};
+            bool changed{false};
+            bool broken{false};
+            bool reload{false};
+        } state{*this};
+        const auto on_event = [](void* ctx, const char*, size_t,
+                                 const char* value, size_t size, int type,
+                                 int64_t revision) {
+            auto& state = *static_cast<WatchState*>(ctx);
+            std::lock_guard<std::mutex> lock(state.client.route_watch_mutex_);
+            state.last_activity = Clock::now();
+            if (type == 0) {
+                const auto before = state.client.master_client_.RouteRevision();
+                const auto err = state.client.master_client_.ApplyRouteTable(
+                    std::string_view(value, size), revision);
+                state.reload = state.reload || err != ErrorCode::OK;
+                state.changed =
+                    state.changed ||
+                    state.client.master_client_.RouteRevision() > before;
+            } else if (type == 2) {
+                state.broken = true;
+            } else if (type == 1 || type == 3) {
+                state.reload = true;
+            }
+            if (!state.reload && (type == 0 || type == 4)) {
+                state.cursor = std::max(state.cursor, revision);
+            }
+            state.client.route_watch_cv_.notify_all();
+        };
 
-        while (routing_refresh_running_.load()) {
-            std::this_thread::sleep_for(kRefreshInterval);
-            TryLoadRoutingOnce();
-            // CVM 多 submaster：同步刷新已发现的 primary 地址，并对新增的
-            // submaster 全量 mount，处理运行期 submaster 增删。
-            RefreshSubmasterAddresses();
+        master_client_.ReloadRouteTable(true, state.cursor);
+        auto next_reload = Clock::now() + seconds(randomUniform(0, 3600));
+        int backoff_ms = 500;
+        std::unique_lock<std::mutex> lock(route_watch_mutex_);
+        while (route_watch_running_) {
+            state.broken = false;
+            state.changed = false;
+            state.last_activity = Clock::now();
+            const auto start_revision = state.cursor + 1;
+            lock.unlock();
+            const auto watch = EtcdHelper::WatchKeyFromRevision(
+                key, handle, start_revision, &state, on_event);
+            lock.lock();
+            while (route_watch_running_ && watch == ErrorCode::OK &&
+                   !state.broken && !state.reload) {
+                if (state.changed) {
+                    state.changed = false;
+                    backoff_ms = 500;
+                    lock.unlock();
+                    RefreshSubmasterAddresses();
+                    lock.lock();
+                    continue;
+                }
+                const auto now = Clock::now();
+                if (now >= next_reload) {
+                    next_reload = now + seconds(randomUniform(2880, 4320));
+                    const auto before = master_client_.RouteRevision();
+                    lock.unlock();
+                    EtcdRevisionId read_revision = 0;
+                    const auto err =
+                        master_client_.ReloadRouteTable(true, read_revision);
+                    const auto current = master_client_.RouteRevision();
+                    lock.lock();
+                    if (err == ErrorCode::OK && current > before &&
+                        current > state.cursor) {
+                        state.cursor = std::max(state.cursor, read_revision);
+                        state.changed = true;
+                        state.broken = true;
+                    }
+                    continue;
+                }
+                const auto liveness_deadline =
+                    state.last_activity + minutes(20);
+                if (now >= liveness_deadline) {
+                    break;
+                }
+                route_watch_cv_.wait_until(
+                    lock, std::min(next_reload, liveness_deadline));
+            }
+
+            lock.unlock();
+            (void)EtcdHelper::CancelWatchWithPrefix(handle.data(),
+                                                    handle.size());
+            while (EtcdHelper::WaitWatchWithPrefixStopped(
+                       handle.data(), handle.size(), 1000) != ErrorCode::OK) {
+                // The callback context must remain alive until the watch exits.
+            }
+            lock.lock();
+            if (state.changed && route_watch_running_) {
+                lock.unlock();
+                RefreshSubmasterAddresses();
+                lock.lock();
+            }
+            if (state.reload) {
+                if (route_watch_cv_.wait_for(
+                        lock, milliseconds(randomUniform(0, 5000)),
+                        [this] { return !route_watch_running_; })) {
+                    break;
+                }
+                lock.unlock();
+                EtcdRevisionId read_revision = 0;
+                const auto result =
+                    master_client_.ReloadRouteTable(true, read_revision);
+                lock.lock();
+                if ((result == ErrorCode::OK ||
+                     result == ErrorCode::ETCD_KEY_NOT_EXIST) &&
+                    read_revision >= start_revision) {
+                    state.cursor = read_revision;
+                    state.reload = false;
+                    lock.unlock();
+                    RefreshSubmasterAddresses();
+                    lock.lock();
+                }
+            }
+            route_watch_cv_.wait_for(lock,
+                                     milliseconds(randomUniform(0, backoff_ms)),
+                                     [this] { return !route_watch_running_; });
+            backoff_ms = std::min(backoff_ms * 2, 30000);
         }
     }
 
@@ -1885,20 +2040,6 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         std::chrono::steady_clock::time_point start_time =
             std::chrono::steady_clock::now();
         auto result = master_client_.GetReplicaList(object_key);
-        // 松耦合重路由：SLOT_NOT_OWNED 表示本地 slot→submaster 视图过期
-        // （分区已重平衡）。刷新一次路由快照后重试，submaster 经 etcd
-        // 收敛视图。
-        if (!result && result.error() == ErrorCode::SLOT_NOT_OWNED &&
-            !etcd_connstring_.empty()) {
-            LOG(WARNING) << "Query: SLOT_NOT_OWNED for key=" << object_key
-                         << ", refreshing slot routing and retrying once";
-            TryLoadRoutingOnce();
-            result = master_client_.GetReplicaList(object_key);
-            if (result) {
-                LOG(INFO) << "Query: re-route retry succeeded for key="
-                          << object_key;
-            }
-        }
         if (!result) {
             return tl::unexpected(result.error());
         }
@@ -1936,35 +2077,6 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
             std::chrono::steady_clock::now();
         auto response =
             master_client_.BatchGetReplicaList(object_keys, tenant_id);
-
-        // 松耦合重路由：任一项返回 SLOT_NOT_OWNED 说明视图过期，刷新一次后
-        // 整体重试；读操作幂等，重复查询已成功项无害。
-        if (!etcd_connstring_.empty()) {
-            bool has_slot_not_owned = false;
-            for (const auto& r : response) {
-                if (!r && r.error() == ErrorCode::SLOT_NOT_OWNED) {
-                    has_slot_not_owned = true;
-                    break;
-                }
-            }
-            if (has_slot_not_owned) {
-                LOG(WARNING)
-                    << "BatchQuery: SLOT_NOT_OWNED in batch of "
-                    << object_keys.size()
-                    << " keys, refreshing slot routing and retrying once";
-                // 巨尾归因（一）：路由刷新整窗。正常 0 tick；若 ~4s
-                // 巨尾样本在此段 出现且 avg 达秒级，则尾延迟源于 etcd
-                // 路由全表重载。
-                SpDiag::PerfPoint pt_refresh(
-                    PerfKey::CVM_BATCH_QUERY_ROUTE_REFRESH,
-                    SpDiag::PerfLevel::MODULE);
-                pt_refresh.Start();
-                TryLoadRoutingOnce();
-                pt_refresh.End(0);
-                response =
-                    master_client_.BatchGetReplicaList(object_keys, tenant_id);
-            }
-        }
 
         // Check if we got the expected number of responses
         if (response.size() != object_keys.size()) {
@@ -8606,25 +8718,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                         return;
                     }
 
-                    std::vector<cvm::MasterRegistration> masters;
-                    ViewVersionId version = 0;
-                    ErrorCode err = cvm::EtcdViewStore::LoadAllMasters(
-                        cvm_cluster_namespace_, masters, version);
-                    if (err != ErrorCode::OK) {
-                        LOG(WARNING) << "RefreshSubmasterAddresses: "
-                                        "LoadAllMasters failed: "
-                                     << err;
-                        return;
-                    }
-
-                    std::vector<std::string> new_addresses;
-                    for (const auto& reg : masters) {
-                        if (reg.role == static_cast<int32_t>(
-                                            cvm::MasterRole::kPrimary) &&
-                            !reg.address.empty()) {
-                            new_addresses.push_back(reg.address);
-                        }
-                    }
+                    auto new_addresses = master_client_.GetSubmasterAddresses();
                     std::sort(new_addresses.begin(), new_addresses.end());
                     // 去重：与 ConnectToCvmSubmasters 保持一致，避免重复
                     // primary 注册导致 全量 mount 对同一 submaster 重复调用。
@@ -8632,6 +8726,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                         std::unique(new_addresses.begin(), new_addresses.end()),
                         new_addresses.end());
 
+                    // 若路由表暂无可用地址，保留已挂载地址。
                     // 若本轮扫描为空（etcd 抖动或所有 primary
                     // 异常），保持现有地址列表不变
                     // （sticky），避免短暂异常清空地址列表导致心跳与全量 mount

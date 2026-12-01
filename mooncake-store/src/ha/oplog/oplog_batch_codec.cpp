@@ -147,17 +147,23 @@ bool JsonEntryToOpLogEntry(const Json::Value& root, uint64_t sequence_id,
 
 }  // namespace
 
-std::string EncodeDurablePrefix(const DurablePrefix& prefix) {
+std::string EncodeDurablePrefix(
+    const DurablePrefix& prefix, const uint64_t* bytes_since_snapshot_trigger) {
     Json::Value root;
     root["schema_version"] =
         static_cast<Json::UInt>(kDurablePrefixSchemaVersion);
     root["batch_id"] = static_cast<Json::UInt64>(prefix.batch_id);
     root["last_seq"] = static_cast<Json::UInt64>(prefix.last_seq);
+    if (bytes_since_snapshot_trigger) {
+        root["bytes_since_snapshot_trigger"] =
+            static_cast<Json::UInt64>(*bytes_since_snapshot_trigger);
+    }
     return WriteJson(root);
 }
 
 bool DecodeDurablePrefix(const std::string& value, DurablePrefix* prefix,
-                         std::string* reason) {
+                         std::string* reason,
+                         uint64_t* bytes_since_snapshot_trigger) {
     if (reason != nullptr) {
         reason->clear();
     }
@@ -188,6 +194,10 @@ bool DecodeDurablePrefix(const std::string& value, DurablePrefix* prefix,
     }
     if (!GetUInt64Field(root, "last_seq", &decoded.last_seq, reason)) {
         return false;
+    }
+    if (bytes_since_snapshot_trigger) {
+        const auto& bytes = root["bytes_since_snapshot_trigger"];
+        *bytes_since_snapshot_trigger = bytes.isUInt64() ? bytes.asUInt64() : 0;
     }
     *prefix = decoded;
     return true;

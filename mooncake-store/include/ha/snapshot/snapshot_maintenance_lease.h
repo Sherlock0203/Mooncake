@@ -12,7 +12,8 @@ class SnapshotMaintenanceLease {
    public:
     static constexpr int64_t kTtlSeconds = 30;
 
-    explicit SnapshotMaintenanceLease(std::string cluster_id);
+    explicit SnapshotMaintenanceLease(std::string cluster_id,
+                                      std::string source_id = {});
     ~SnapshotMaintenanceLease();
 
     SnapshotMaintenanceLease(const SnapshotMaintenanceLease&) = delete;

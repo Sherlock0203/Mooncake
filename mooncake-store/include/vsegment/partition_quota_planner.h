@@ -66,7 +66,8 @@ ErrorCode BuildDiscoveredQuotaPlan(
     const std::vector<cvm::MasterRegistration>& masters,
     const std::vector<std::pair<std::string, cvm::MountEntry>>& mounts,
     PartitionQuotaPlanRequest* request, std::string* detail = nullptr,
-    bool allow_non_exclusive = false);
+    bool allow_non_exclusive = false,
+    uint16_t routing_count = cvm::kPartitionCount);
 
 struct PartitionQuotaPlanResult {
     ErrorCode error{ErrorCode::OK};

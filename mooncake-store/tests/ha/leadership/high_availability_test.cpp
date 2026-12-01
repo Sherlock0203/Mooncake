@@ -67,6 +67,8 @@ DEFINE_int64(ha_supervisor_client_live_ttl_sec, DEFAULT_CLIENT_LIVE_TTL_SEC,
              "Child client active TTL");
 DEFINE_int64(ha_supervisor_client_suspicion_ttl_sec,
              DEFAULT_CLIENT_SUSPICION_TTL_SEC, "Child client suspicion TTL");
+DEFINE_int64(ha_supervisor_leader_lease_ttl_sec,
+             DEFAULT_MASTER_VIEW_LEASE_TTL_SEC, "Child leadership lease TTL");
 
 void HighAvailabilityTest::SetUpTestSuite() {
     // Initialize glog
@@ -232,6 +234,10 @@ class SupervisorChildProcess {
         etcd_endpoints_ = std::move(endpoints);
     }
 
+    void SetLeaderLeaseTtl(std::chrono::seconds ttl) {
+        leader_lease_ttl_ = ttl;
+    }
+
     bool Start() {
         // The parent may run client threads, so build everything the child
         // needs before fork(); between fork and exec the child only calls
@@ -245,6 +251,8 @@ class SupervisorChildProcess {
             "--ha_supervisor_cluster_id=" + cluster_id_,
             std::string("--ha_supervisor_enable_oplog=") +
                 (enable_oplog_ ? "true" : "false"),
+            "--ha_supervisor_leader_lease_ttl_sec=" +
+                std::to_string(leader_lease_ttl_.count()),
             "--ha_supervisor_client_live_ttl_sec=" +
                 std::to_string(client_live_ttl_sec_),
             "--ha_supervisor_client_suspicion_ttl_sec=" +
@@ -329,6 +337,7 @@ class SupervisorChildProcess {
     std::string shutdown_file_;
     int64_t client_live_ttl_sec_;
     int64_t client_suspicion_ttl_sec_;
+    std::chrono::seconds leader_lease_ttl_{DEFAULT_MASTER_VIEW_LEASE_TTL_SEC};
     std::string etcd_endpoints_ = FLAGS_etcd_endpoints;
 };
 
@@ -394,6 +403,7 @@ int RunSupervisorChild() {
     config.ha_backend_connstring = FLAGS_etcd_endpoints;
     config.etcd_endpoints = FLAGS_etcd_endpoints;
     config.cluster_id = FLAGS_ha_supervisor_cluster_id;
+    config.ha_leader_lease_ttl_sec = FLAGS_ha_supervisor_leader_lease_ttl_sec;
     config.enable_oplog = FLAGS_ha_supervisor_enable_oplog;
 
     // Arm the shutdown bound and the handlers like main() does in HA mode.
@@ -1958,6 +1968,7 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
     const auto etcd = FirstEtcdHostPort();
     ASSERT_TRUE(etcd.has_value());
 
+    constexpr auto lease_ttl = 5s;
     ScopedFailPointDir failpoints;
     failpoints.Arm("supervisor_before_shutdown_release");
     const auto ports = FreePortPairs(1);
@@ -1969,6 +1980,7 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path);
     child.SetEtcdEndpoints(relay.Endpoint());
+    child.SetLeaderLeaseTtl(lease_ttl);
     ASSERT_TRUE(child.Start());
     const std::string key = MasterViewKey(cluster_id);
     const auto lease_id = WaitForWarmingLeaseId(child, key, 20s);
@@ -1986,14 +1998,14 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
     CutRelay(relay);
     const auto t_cut = std::chrono::steady_clock::now();
 
-    // The child cannot refresh after the cut, so a refresh at the cut leaves
-    // at most the TTL, and at 2 s after it at most 3 s. A reading of 4 s or
-    // more therefore comes from the keeper.
+    // Two seconds after the cut, any refresh from the child leaves at most
+    // lease_ttl - 2s. A larger reading proves the keeper refreshed the lease.
     std::this_thread::sleep_until(t_cut + 2s);
     bool keeper_refreshed = false;
     while (!keeper_refreshed && std::chrono::steady_clock::now() < t_cut + 4s) {
         const auto remaining = LeaseRemainingSeconds(*lease_id);
-        keeper_refreshed = remaining.has_value() && *remaining >= 4;
+        keeper_refreshed =
+            remaining.has_value() && *remaining > (lease_ttl - 2s).count();
         if (!keeper_refreshed) {
             std::this_thread::sleep_for(100ms);
         }
@@ -2023,8 +2035,7 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
 
     keeper.Stop();
     const auto t_stop = std::chrono::steady_clock::now();
-    EXPECT_TRUE(WaitForEtcdKeyGone(
-        key, std::chrono::seconds(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC) + 5s))
+    EXPECT_TRUE(WaitForEtcdKeyGone(key, lease_ttl + 5s))
         << "the lease must expire by TTL once the keeper stops";
     LOG(INFO) << "failed release: release barrier at "
               << MillisBetween(t_sig, t_rel) << " ms after the signal, exit "
@@ -2086,6 +2097,9 @@ TEST_F(HighAvailabilityTest, FailedOrdinaryReleaseThenRequestExitsNonzero) {
 
 namespace {
 
+// Match the test's lease to the conservative whole-second TTL measurement.
+constexpr auto kFailoverLeaseTtl = 5s;
+
 // Times in milliseconds from t_sig, the instant before the signal call.
 struct FailoverMeasurement {
     int64_t remaining_s = 0;
@@ -2101,8 +2115,6 @@ struct FailoverMeasurement {
 // publishes its address. The watch starts before the signal, and the
 // acquisition is observed before the old process is reaped.
 void MeasureFailover(bool graceful, FailoverMeasurement* out) {
-    constexpr auto kLeaseTtl =
-        std::chrono::seconds(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     const auto ports = FreePortPairs(2);
     ASSERT_EQ(ports.size(), 2u);
     const std::string name = graceful ? "failover-sigterm" : "failover-sigkill";
@@ -2117,12 +2129,14 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
 
     SupervisorChildProcess leader(ports[0].rpc, ports[0].admin, cluster_id,
                                   /*enable_oplog=*/false, leader_log);
+    leader.SetLeaderLeaseTtl(kFailoverLeaseTtl);
     ASSERT_TRUE(leader.Start());
     const auto old_lease = WaitForWarmingLeaseId(leader, key, 20s);
     ASSERT_TRUE(old_lease.has_value());
     ASSERT_TRUE(WaitForServing(leader, ports[0].admin, 20s));
     SupervisorChildProcess standby(ports[1].rpc, ports[1].admin, cluster_id,
                                    /*enable_oplog=*/false, standby_log);
+    standby.SetLeaderLeaseTtl(kFailoverLeaseTtl);
     ASSERT_TRUE(standby.Start());
     ASSERT_TRUE(WaitForHealthSubstring(
         standby, ports[1].admin,
@@ -2164,7 +2178,7 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
         [](const MasterViewEventLog::Event& e) {
             return e.type == MasterViewEventLog::kDelete;
         },
-        0, t_sig + kLeaseTtl + 10s, &index);
+        0, t_sig + kFailoverLeaseTtl + 10s, &index);
     ASSERT_TRUE(deleted.has_value()) << "master_view was never deleted";
     const auto acquired = events.WaitFor(
         [&](const MasterViewEventLog::Event& e) {
@@ -2242,7 +2256,10 @@ TEST_F(HighAvailabilityTest, SigkillFailoverWaitsForLeaseTtl) {
     EXPECT_GE(m.deleted_ms, m.margin_ms)
         << "the old key cannot go before the server-reported remaining TTL";
     EXPECT_GE(m.acquired_ms, m.deleted_ms);
-    EXPECT_LE(m.deleted_ms, 1000 * (DEFAULT_MASTER_VIEW_LEASE_TTL_SEC + 5));
+    EXPECT_LE(m.deleted_ms,
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  kFailoverLeaseTtl + 5s)
+                  .count());
     EXPECT_LE(m.serving_ms, 40000);
 }
 

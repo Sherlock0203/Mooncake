@@ -325,8 +325,9 @@ add_store_test(tenant_quota_test tenant_quota_test.cpp)
 add_store_test(tenant_quota_manager_test tenant_quota_manager_test.cpp)
 add_store_test(tenant_quota_policy_test tenant_quota_policy_test.cpp)
 add_store_test(tenant_id_test tenant_id_test.cpp)
-add_store_test(slot_hash_test slot_hash_test.cpp)
+add_store_test(partition_hash_test partition_hash_test.cpp)
 add_store_test(partition_router_test partition_router_test.cpp)
+add_store_test(cvm_ha_policy_test cvm_ha_policy_test.cpp)
 add_store_test(object_part_test object_part_test.cpp)
 add_store_test(object_route_test object_route_test.cpp)
 add_store_test(heap_optional_test heap_optional_test.cpp)
@@ -569,6 +570,9 @@ add_store_test(mmap_arena_config_test mmap_arena_config_test.cpp)
 add_store_test(mmap_arena_fallback_test mmap_arena_fallback_test.cpp)
 add_store_test(object_data_type_test object_data_type_test.cpp)
 add_subdirectory(e2e)
+# Multi-submaster system tests (real etcd + mooncake_master processes).
+# Only built with STORE_USE_ETCD; see st/CMakeLists.txt.
+add_subdirectory(st)
 
 add_executable(high_availability_test ha/leadership/high_availability_test.cpp)
 target_include_directories(high_availability_test
@@ -699,6 +703,29 @@ target_link_libraries(shutdown_request_test PRIVATE glog::glog gtest gtest_main
                                                     pthread)
 add_test(NAME shutdown_request_test COMMAND shutdown_request_test)
 add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
+
+# Drives several CvmController instances against a real etcd. It takes
+# --etcd_endpoints and brings its own main() to parse it, so gtest_main is not
+# linked; CTest is given the port because it cannot pass flags otherwise.
+# Starts 8 cases and waits for leader/takeover convergence, so give it budget.
+add_executable(cvm_controller_ha_test cvm_controller_ha_test.cpp)
+target_include_directories(cvm_controller_ha_test
+                           PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+target_link_libraries(
+  cvm_controller_ha_test
+  PRIVATE mooncake_store
+          master_service_test_peer
+          transfer_engine
+          cachelib_memory_allocator
+          ${ETCD_WRAPPER_LIB}
+          glog::glog
+          gflags::gflags
+          ibverbs
+          gtest
+          pthread)
+add_test(NAME cvm_controller_ha_test
+         COMMAND cvm_controller_ha_test --etcd_endpoints=127.0.0.1:2379)
+set_tests_properties(cvm_controller_ha_test PROPERTIES TIMEOUT 1200)
 
 foreach(
   target

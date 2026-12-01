@@ -50,7 +50,7 @@ class InterMasterRpcClient {
     // the segment is unmounted).
     static constexpr size_t kMaxBroadcastFreeQueueSize = 100000;
 
-    InterMasterRpcClient();
+    explicit InterMasterRpcClient(bool control_probe = false);
 
     ~InterMasterRpcClient();
 
@@ -83,6 +83,10 @@ class InterMasterRpcClient {
     tl::expected<InterMasterHandshakeResponse, ErrorCode> Handshake(
         const std::string& master_id);
 
+    tl::expected<bool, ErrorCode> ProbeEtcdOutage(const std::string& address,
+                                                  const std::string& cluster,
+                                                  const std::string& master_id);
+
     // Handshakes every known member except `self_master_id` (logging-only
     // helper for startup verification). Returns the number of successes.
     size_t HandshakeAll(const std::string& self_master_id);
@@ -100,7 +104,7 @@ class InterMasterRpcClient {
         const std::string& master_id, const std::string& tenant_id,
         const std::string& key, uint64_t slice_length, uint64_t replica_num,
         const std::vector<std::string>& preferred_segments,
-        uint64_t allocation_token);
+        uint64_t allocation_token, uint64_t owner_epoch);
 
     // Frees replicas previously allocated via AllocateReplicas on the
     // target submaster. Returns true when a keepalive entry was found.
@@ -143,7 +147,8 @@ class InterMasterRpcClient {
     // Relays a FULL PutStart to the slot-owning submaster. The owner executes
     // the complete local PutStart (alloc + metadata + keepalive) and returns
     // the descriptors, which the caller relays to the client. The owner's
-    // OwnsSlot==true so it does not re-forward (chain stops at the first hop).
+    // OwnsPartition==true so it does not re-forward (chain stops at the first
+    // hop).
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const std::string& master_id, const UUID& client_id,
         const std::string& key, const std::string& tenant_id,
@@ -160,43 +165,47 @@ class InterMasterRpcClient {
 
     // Pulls the object-metadata export for `slot` from the previous owner
     // `master_id`. The previous owner keeps its local metadata and the staged
-    // export until AckSlotImported arrives.
-    tl::expected<SlotMetadataExport, ErrorCode> ExportSlot(
+    // export until AckPartitionImported arrives.
+    tl::expected<PartitionMetadataExport, ErrorCode> ExportPartition(
         const std::string& master_id, uint16_t slot,
         const std::string& requester_master_id);
 
     // Notifies the previous owner that `slot`'s metadata has been imported,
     // so it can drop its local metadata (and clear the staged export).
     // Returns true when the previous owner had a staged export.
-    tl::expected<bool, ErrorCode> AckSlotImported(
+    tl::expected<bool, ErrorCode> AckPartitionImported(
         const std::string& master_id, uint16_t slot,
         const std::string& importer_master_id);
 
     // ----- 段级批量迁移（§16.19.2，P4 reshard）-----
 
-    // 一次拉取 [first_slot, last_slot] 闭区间内所有 slot 的元数据快照。
-    // 服务端优先返回 staged 缓存，缺失时即时构建（kMigrating 冻结写后
-    // 快照稳定）；重复拉取幂等——ack 前源不清数据。
-    tl::expected<std::vector<SlotMetadataExport>, ErrorCode> ExportSlotBatch(
-        const std::string& master_id, uint16_t first_slot, uint16_t last_slot,
-        const std::string& requester_master_id);
+    // 一次拉取 [first_partition_id, last_partition_id] 闭区间内所有 slot
+    // 的元数据快照。 服务端优先返回 staged 缓存，缺失时即时构建（kMigrating
+    // 冻结写后 快照稳定）；重复拉取幂等——ack 前源不清数据。
+    tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
+    ExportPartitionBatch(const std::string& master_id,
+                         uint16_t first_partition_id,
+                         uint16_t last_partition_id,
+                         const std::string& requester_master_id);
 
-    // 心跳交接专用批量拉取（slot 就绪加速）：与 ExportSlotBatch 的差异是
+    // 心跳交接专用批量拉取（slot 就绪加速）：与 ExportPartitionBatch 的差异是
     // 源侧对未 staged 的 slot 施加「必须已失去归属」门控（心跳路径无
     // kMigrating 冻结写，仍持有归属时的即时构建会读到活快照）；仍持有归属
     // 的 slot 缺席于响应，调用方回退单 slot 路径。新方法独立于既有签名——
     // 滚动升级期间旧 peer 无此方法，返回 RPC 错误由调用方兜底。
-    tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
-    ExportSlotBatchGated(const std::string& master_id, uint16_t first_slot,
-                         uint16_t last_slot,
-                         const std::string& requester_master_id);
+    tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
+    ExportPartitionBatchGated(const std::string& master_id,
+                              uint16_t first_partition_id,
+                              uint16_t last_partition_id,
+                              const std::string& requester_master_id);
 
-    // 段级 ack：目标安装完成后通知源删除 [first_slot, last_slot] 内全部
-    // 本地元数据（DropSlotMetadataRange）。失败由目标侧重试（源不清数据，
+    // 段级 ack：目标安装完成后通知源删除 [first_partition_id,
+    // last_partition_id] 内全部
+    // 本地元数据（DropPartitionMetadataRange）。失败由目标侧重试（源不清数据，
     // 重发无损）。
-    tl::expected<bool, ErrorCode> AckSlotRangeImported(
-        const std::string& master_id, uint16_t first_slot, uint16_t last_slot,
-        const std::string& importer_master_id);
+    tl::expected<bool, ErrorCode> AckPartitionRangeImported(
+        const std::string& master_id, uint16_t first_partition_id,
+        uint16_t last_partition_id, const std::string& importer_master_id);
 
    private:
     // Generic sync RPC invocation against the pool of the target address.

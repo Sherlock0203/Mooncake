@@ -56,6 +56,43 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     HotStandbyService& standby, BatchOpLogSnapshotCapture& capture,
     const std::string& snapshot_root, const std::string& snapshot_id,
     size_t chunk_object_count, int64_t created_at_ms) {
+    return WriteCapture(
+        capture, snapshot_root, snapshot_id, chunk_object_count, created_at_ms,
+        [&](auto& objects) {
+            return standby.CopyNextBatchOpLogSnapshotChunk(chunk_object_count,
+                                                           capture, objects);
+        },
+        [&] { standby.EndBatchOpLogSnapshotCapture(capture); });
+}
+
+tl::expected<std::string, std::string>
+BatchOpLogSnapshotWriter::WriteMaterialized(
+    const StandbyMetadataStore& metadata, const DurablePrefix& cursor,
+    ViewVersionId owner_epoch,
+    std::vector<vsegment::PartitionVSegmentSnapshot> vsegments,
+    const std::string& snapshot_root, const std::string& snapshot_id,
+    size_t chunk_object_count, int64_t created_at_ms) {
+    auto lease = std::make_shared<BatchOpLogSnapshotCapture::LeaseState>();
+    BatchOpLogSnapshotCapture capture(
+        cursor.last_seq, cursor.batch_id, owner_epoch, {},
+        metadata.BeginSnapshotTraversal(), 0, std::move(lease));
+    capture.vsegment_partitions = std::move(vsegments);
+    capture.object_storage = metadata.SnapshotObjectReplicas();
+    return WriteCapture(
+        capture, snapshot_root, snapshot_id, chunk_object_count, created_at_ms,
+        [&](auto& objects) {
+            return metadata.CopyNextSnapshotChunk(chunk_object_count,
+                                                  capture.cursor_, objects);
+        },
+        [&] { capture.Release(); });
+}
+
+tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::WriteCapture(
+    BatchOpLogSnapshotCapture& capture, const std::string& snapshot_root,
+    const std::string& snapshot_id, size_t chunk_object_count,
+    int64_t created_at_ms,
+    const std::function<bool(std::vector<StandbyObjectEntry>&)>& copy_next,
+    const std::function<void()>& release) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Upload);
     bool capture_active = true;
@@ -65,7 +102,7 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
 
     auto end_capture = [&] {
         if (capture_active) {
-            standby.EndBatchOpLogSnapshotCapture(capture);
+            release();
             capture_active = false;
         }
     };
@@ -196,8 +233,7 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     uint64_t chunk_index = 0;
     while (!capture.done()) {
         std::vector<StandbyObjectEntry> objects;
-        if (!standby.CopyNextBatchOpLogSnapshotChunk(chunk_object_count,
-                                                     capture, objects)) {
+        if (!copy_next(objects)) {
             return fail("Batch OpLog snapshot capture was cancelled");
         }
         if (objects.empty()) {

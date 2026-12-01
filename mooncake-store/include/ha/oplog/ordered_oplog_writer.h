@@ -18,10 +18,23 @@
 
 namespace mooncake {
 
+struct RejectedOpLogEntry {
+    size_t index;
+    ErrorCode error;
+};
+
 struct OrderedOpLogWriterConfig {
     size_t max_entries_per_batch{1024};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
+    std::function<ErrorCode(OpLogEntry&)> prepare_entry;
+    bool buffer_during_retry{false};
+    size_t max_buffered_bytes{0};
+    // Identify entries that cannot be committed, allowing other streams
+    // in the same batch to proceed. Atomic groups are rejected together.
+    std::function<tl::expected<std::vector<RejectedOpLogEntry>, ErrorCode>(
+        const OpLogBatchRecord&)>
+        find_rejected_entries;
 };
 
 enum class OrderedOpLogWriterTerminalReason {
@@ -102,6 +115,7 @@ class OrderedOpLogWriter {
     // Return a future for durability, independently of callback completion,
     // without blocking the calling thread. An already-covered sequence is
     // immediately ready with OK, even after terminal failure or Stop().
+    // Rejected entries complete with the error for their partition or group.
     // Otherwise, terminal failure completes it with the terminal error, and
     // Stop() completes it with UNAVAILABLE_IN_CURRENT_STATUS. Promises are
     // fulfilled outside the writer mutex. Callers can co_await the future and
@@ -109,6 +123,7 @@ class OrderedOpLogWriter {
     async_simple::Future<ErrorCode> AwaitDurable(uint64_t sequence);
 
     bool IsAccepting() const;
+    bool IsPartitionDrained(uint32_t partition_id) const;
     bool IsCallbackThread() const;
     // Waits for storage durability, independently of the callback queue.
     ErrorCode WaitDurable(uint64_t sequence_id,

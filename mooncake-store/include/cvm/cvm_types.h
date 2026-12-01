@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -9,12 +10,16 @@
 namespace mooncake {
 namespace cvm {
 
+inline constexpr uint16_t kPartitionCount = 1024;
+inline constexpr uint16_t kLegacyHashPartitionCount = 16384;
+inline constexpr uint32_t kPartitionLayoutVersion = 1;
+
 // ---------------------------------------------------------------------------
 // Enumerations
 // ---------------------------------------------------------------------------
 
 // Ownership state of a logical KV slot.
-enum class SlotState : int32_t {
+enum class PartitionState : int32_t {
     kStable = 0,     // Served by primary_master_id.
     kMigrating = 1,  // Handing off to migrating_to_master_id.
 };
@@ -31,13 +36,6 @@ enum class MasterRole : int32_t {
 
 // NOTE: enum fields are stored as int32_t so the records serialize/deserialize
 // identically across languages and compiler settings.
-struct SlotOwner {
-    uint16_t slot{0};
-    std::string primary_master_id;
-    int32_t state{0};  // SlotState
-    std::string migrating_to_master_id;  // empty when stable
-};
-YLT_REFL(SlotOwner, slot, primary_master_id, state, migrating_to_master_id);
 
 // ---------------------------------------------------------------------------
 // Segment neutral entity (one per segment, no owner) — replaces the old
@@ -115,15 +113,18 @@ struct MasterRegistration {
     // 谁先注册 revision 越小。NOT 序列化进 value（YLT_REFL 不含此字段），
     // 由 LoadAllMasters 从 key 元数据填充。
     int64_t create_revision{0};
+    std::string host_id;
+    std::string availability_zone;
 };
-YLT_REFL(MasterRegistration, master_id, address, role, registered_at_ms);
+YLT_REFL(MasterRegistration, master_id, address, role, registered_at_ms,
+         host_id, availability_zone);
 
 // 确定性 primary 排序键（先到先得）：按 etcd create_revision 升序，谁先注册
 // 谁排前；revision 缺失或相等的退化时按 master_id 稳定排序，保证节点/客户端
 // 推导结果字节级一致。所有建环路径（服务端角色、slot 归属、客户端路由）必须
 // 使用同一比较器，否则环不一致会导致转发/震荡。
-inline bool MasterRegistrationRankLess(const MasterRegistration& a,
-                                       const MasterRegistration& b) {
+inline bool MasterRegistrationLess(const MasterRegistration& a,
+                                   const MasterRegistration& b) {
     if (a.create_revision != b.create_revision) {
         return a.create_revision < b.create_revision;
     }
@@ -143,56 +144,153 @@ inline bool IsMemberAlive(const std::vector<MasterRegistration>& members,
     return false;
 }
 
-// Cluster-wide ring configuration persisted under /cvm/{ns}/cluster_meta
-// (确定性哈希方案 §15.3). Clients and masters derive the same primary_ids =
-// sort(members by create_revision)[0:submaster_count]（先到先得，见
-// MasterRegistrationRankLess）from this count, so slot ownership no longer
-// needs to be persisted per slot.
-//
-// slot_group_count（§16.14.2）：RingSlot 槽位组数 G。旧数据缺省 1（YLT_REFL
-// 反序列化落默认值），退化为单 primary、与 §15 环等价，向上兼容可回滚。
-// G 在集群创建时设定、运行期恒不变（变更属冷操作，§16.8 前提）。
-struct RingMeta {
-    uint32_t submaster_count{1};
-    uint32_t slot_group_count{1};
-    // Defaults to the historical value when reading metadata written by an
-    // older version. New deployments persist the value selected by
-    // MC_STORE_PARTITION_SLOT_COUNT so clients can reject configuration drift.
-    uint32_t slot_count{16384};
+// The persisted layout identifies the partition format and hash domain.
+struct PartitionLayout {
+    uint32_t schema_version{kPartitionLayoutVersion};
+    uint32_t partition_count{kPartitionCount};
+    uint32_t legacy_primary_count{0};
+    uint32_t legacy_rank_count{0};
+    uint32_t legacy_hash_partition_count{0};
+
+    bool fixed_partitions() const {
+        return schema_version == kPartitionLayoutVersion;
+    }
+    friend bool operator==(const PartitionLayout&,
+                           const PartitionLayout&) = default;
+
+    uint32_t assignment_count() const {
+        return fixed_partitions() ? partition_count : legacy_rank_count;
+    }
+    bool valid() const {
+        if (fixed_partitions()) return partition_count == kPartitionCount;
+        return schema_version == 0 && partition_count == 0 &&
+               legacy_primary_count > 0 && legacy_rank_count > 0 &&
+               legacy_rank_count <= legacy_hash_partition_count &&
+               legacy_hash_partition_count <= kLegacyHashPartitionCount &&
+               (legacy_hash_partition_count &
+                (legacy_hash_partition_count - 1)) == 0;
+    }
 };
-YLT_REFL(RingMeta, submaster_count, slot_group_count, slot_count);
 
-// ---------------------------------------------------------------------------
-// RingSlot 槽位组归属（§16.14.1），持久化于 /cvm/{ns}/ring_slots/{rank}。
-// ---------------------------------------------------------------------------
+// Fences ownership changes against the current CVM leader registration.
+struct CvmWriteFence {
+    std::string master_id;
+    EtcdRevisionId term{0};
+    bool fixed_partitions{true};
+};
 
-// 槽位组归属记录（rank 是 key 里的稳定值，value 内冗余供校验）。
-// 不绑任何 lease：liveness 由 masters/{id} 的 lease 唯一承担（§16.14.4），
-// 本结构只保存归属状态；owner 变更统一走 epoch CAS（fencing token）。
-struct RingSlotAssign {
-    uint32_t rank{0};                     // 槽位组索引 0..G-1（冗余，读取时校验 key 与 value 一致，防写错槽）
-    std::string primary_id;               // 当前 serving 该段的 primary master_id（兼管时同一 primary_id 出现在多个 rank）
+// A fixed partition's assignment, or a group assignment in the legacy layout.
+// The ID is present in both the key and value for validation. Assignments
+// are persistent, while member liveness comes from the registration lease.
+struct PartitionAssign {
+    uint32_t partition_id{0};
+    std::string primary_id;  // The same master can own multiple partitions.
     std::vector<std::string> standby_ids; // 配对 standby（按晋升优先级升序，1:1 配对时仅 1 个元素，§16.18.1）
-    int32_t state{0};                     // SlotState: kStable=0 / kMigrating=1（P2 恒 kStable，为 P4 reshard 预留）
+    int32_t state{0};  // PartitionState: kStable=0 / kMigrating=1（P2 恒
+                       // kStable，为 P4 reshard 预留）
     std::string migrating_to_id;          // reshard 目标 primary（kStable 时为空）
     uint64_t epoch{0};                    // 乐观锁版本号，owner 每次切换 +1（跨代 fencing）
+    std::string recovery_source_id;
+    EtcdRevisionId mod_revision{0};  // etcd metadata, excluded from JSON.
+    uint64_t cold_epoch{0};  // Last cold reset, retained across handoffs.
+    std::vector<int64_t> migration_failures_ms;  // Unix ms, newest last.
 };
-YLT_REFL(RingSlotAssign, rank, primary_id, standby_ids, state,
-         migrating_to_id, epoch);
+YLT_REFL(PartitionAssign, partition_id, primary_id, standby_ids, state,
+         migrating_to_id, epoch, recovery_source_id, cold_epoch,
+         migration_failures_ms);
+
+struct RouteEntry {
+    uint32_t partition_id{0};
+    std::string owner_id;
+    std::string owner_address;
+    uint64_t epoch{0};
+    int32_t state{0};
+    std::string migrating_to_address;
+
+    friend bool operator==(const RouteEntry&, const RouteEntry&) = default;
+};
+YLT_REFL(RouteEntry, partition_id, owner_id, owner_address, epoch, state,
+         migrating_to_address);
+
+struct RouteTable {
+    uint64_t version{0};
+    uint32_t partition_count{kPartitionCount};
+    std::vector<RouteEntry> entries;
+    uint32_t schema_version{kPartitionLayoutVersion};
+
+    uint32_t legacy_hash_partition_count{0};
+
+    bool fixed_partitions() const {
+        return schema_version == kPartitionLayoutVersion;
+    }
+    bool valid_layout() const {
+        if (fixed_partitions()) {
+            return partition_count == kPartitionCount &&
+                   legacy_hash_partition_count == 0;
+        }
+        return PartitionLayout{schema_version, 0, 1, partition_count,
+                               legacy_hash_partition_count}
+            .valid();
+    }
+};
+YLT_REFL(RouteTable, version, partition_count, entries, schema_version,
+         legacy_hash_partition_count);
+
+inline bool SameRouteContent(const RouteTable& a, const RouteTable& b) {
+    return a.partition_count == b.partition_count &&
+           a.legacy_hash_partition_count == b.legacy_hash_partition_count &&
+           a.schema_version == b.schema_version && a.entries == b.entries;
+}
+
+struct PinnedPartition {
+    uint32_t partition_id{0};
+    std::string target_id;
+    bool force{false};
+};
+YLT_REFL(PinnedPartition, partition_id, target_id, force);
+
+struct PartitionSnapshotTrigger {
+    uint64_t byte_threshold_batch{0};
+    struct Gap {
+        uint64_t owner_epoch;
+        ViewVersionId revision;
+    };
+    std::map<std::string, Gap> gaps;
+};
+
+struct PartitionSnapshotJob {
+    uint32_t partition_id{0};
+    uint64_t owner_epoch{0};
+    std::string executor_id;
+    int64_t created_at_ms{0};
+    std::string leader_id;
+    EtcdRevisionId leader_term{0};
+    bool failed{false};
+};
+YLT_REFL(PartitionSnapshotJob, partition_id, owner_epoch, executor_id,
+         created_at_ms, leader_id, leader_term, failed);
+
+struct RebalanceControl {
+    bool paused{false};
+    std::vector<PinnedPartition> pinned;
+    std::vector<PinnedPartition> manual_queue;
+    uint64_t request_seq{0};
+};
+YLT_REFL(RebalanceControl, paused, pinned, manual_queue, request_seq);
 
 // ---------------------------------------------------------------------------
-// reshard 意图（§16.19.1），持久化于 /cvm/{ns}/reshard_intent/{rank}。
+// reshard 意图（§16.19.1），持久化于 /cvm/{ns}/reshard_intent/{partition_id}。
 // ---------------------------------------------------------------------------
 
 // 显式迁移意图：管理员（扩缩容）或原生认领者写入；目标 primary 的
 // reshard driver 消费（断点续传：节点重启后意图仍在），完成后删除。
-// 与 ring_slots 一样是「持久化状态 = 唯一真相」的延续。
+// 与 partition assignments 一样是「持久化状态 = 唯一真相」的延续。
 struct ReshardIntent {
-    uint32_t rank{0};              // 目标槽位组
+    uint32_t partition_id{0};      // 目标槽位组
     std::string source_primary_id; // 迁出方（快照仍由其持有，ack 前不删）
     std::string target_primary_id; // 迁入方（driver 持有者）
 };
-YLT_REFL(ReshardIntent, rank, source_primary_id, target_primary_id);
+YLT_REFL(ReshardIntent, partition_id, source_primary_id, target_primary_id);
 
 }  // namespace cvm
 }  // namespace mooncake

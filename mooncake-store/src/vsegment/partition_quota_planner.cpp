@@ -14,7 +14,7 @@
 #include "crc32c.h"
 #include "cvm/cvm_keys.h"
 #include "cvm/etcd_view_store.h"
-#include "cvm/slot_hash.h"
+#include "cvm/legacy_partition_layout.h"
 
 namespace mooncake::vsegment {
 namespace {
@@ -35,7 +35,7 @@ ErrorCode BuildDiscoveredQuotaPlan(
     const std::vector<cvm::MasterRegistration>& masters,
     const std::vector<std::pair<std::string, cvm::MountEntry>>& mounts,
     PartitionQuotaPlanRequest* request, std::string* detail,
-    bool allow_non_exclusive) {
+    bool allow_non_exclusive, uint16_t routing_count) {
     (void)allow_non_exclusive;  // 已默认接受非独占 segment，保留参数兼容旧调用
     if (!request) return ErrorCode::INVALID_PARAMS;
     if (policy.member_count == 0 || policy.stripe_size == 0 ||
@@ -222,8 +222,10 @@ ErrorCode BuildDiscoveredQuotaPlan(
                   return a.segment_id < b.segment_id;
               });
     // Partition 列表由 KV PT 生成（确定性哈希方案，slot 即 partition）。
-    for (uint16_t slot = 0; slot < cvm::SlotCount(); ++slot)
-        next.partition_ids.push_back(std::to_string(slot));
+    for (uint16_t partition_id = 0; partition_id < routing_count;
+         ++partition_id) {
+        next.partition_ids.push_back(std::to_string(partition_id));
+    }
     std::string serialized;
     struct_json::to_json(next, serialized);
     Crc32c crc;
@@ -406,10 +408,11 @@ ErrorCode EtcdPartitionQuotaSnapshotStore::Load(
     return ErrorCode::OK;
 }
 
-ErrorCode PlanAndPublishDiscoveredQuota(
-    const std::string& cluster_namespace, const VSegmentUserPolicy& policy,
-    size_t max_etcd_value_bytes, std::string* detail,
-    std::string* out_summary_json) {
+ErrorCode PlanAndPublishDiscoveredQuota(const std::string& cluster_namespace,
+                                        const VSegmentUserPolicy& policy,
+                                        size_t max_etcd_value_bytes,
+                                        std::string* detail,
+                                        std::string* out_summary_json) {
     // ---- 1. 从 etcd 现拉资源事实（segments / masters / mounts）----
     std::vector<cvm::SegmentDescriptor> descriptors;
     std::vector<cvm::MasterRegistration> masters;
@@ -470,8 +473,26 @@ ErrorCode PlanAndPublishDiscoveredQuota(
 
     // ---- 2. 构建规划请求 + 计算（三核心参数校验在 Build 内）----
     PartitionQuotaPlanRequest request;
+    uint16_t routing_count = cvm::kPartitionCount;
+    if (cvm::LegacySubmasterLayoutEnabled()) {
+        cvm::PartitionLayout layout;
+        ViewVersionId revision = 0;
+        error = cvm::EtcdViewStore::LoadClusterMeta(cluster_namespace, layout,
+                                                    revision);
+        if (error == ErrorCode::OK && !layout.fixed_partitions()) {
+            if (layout.legacy_hash_partition_count !=
+                cvm::LegacyPartitionCount()) {
+                return ErrorCode::INVALID_PARAMS;
+            }
+            routing_count =
+                static_cast<uint16_t>(layout.legacy_hash_partition_count);
+        } else if (error != ErrorCode::OK &&
+                   error != ErrorCode::ETCD_KEY_NOT_EXIST) {
+            return error;
+        }
+    }
     error = BuildDiscoveredQuotaPlan(policy, descriptors, masters, mounts,
-                                     &request, detail);
+                                     &request, detail, false, routing_count);
     if (error != ErrorCode::OK) return error;
     auto result = PartitionQuotaPlanner().Plan(request);
     if (!result) {

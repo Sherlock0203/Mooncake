@@ -496,11 +496,13 @@ std::string HAMetricManager::serialize_metrics() {
 
     {
         SnapshotRuntime snapshot;
+        SubmasterRuntime submaster;
         decltype(snapshot_operations_) operation_stats;
         decltype(snapshot_skips_) skips;
         {
             std::lock_guard<std::mutex> lock(snapshot_runtime_mutex_);
             snapshot = snapshot_runtime_;
+            submaster = submaster_runtime_;
             operation_stats = snapshot_operations_;
             skips = snapshot_skips_;
         }
@@ -592,6 +594,40 @@ std::string HAMetricManager::serialize_metrics() {
                << "ha_snapshot_errors_total" << label << stats.errors << "\n"
                << "ha_snapshot_duration_us_total" << label << stats.elapsed_us
                << "\n";
+        }
+        if (submaster.enabled) {
+            const auto metric = [&ss](const char* name, const char* type,
+                                      uint64_t value) {
+                ss << "# TYPE ha_submaster_" << name << " " << type
+                   << "\nha_submaster_" << name << " " << value << "\n";
+            };
+            metric("cold_starts_total", "counter", submaster.cold_starts);
+            metric("cold_start_blocked_total", "counter",
+                   submaster.cold_start_blocked);
+            metric("live_standby_slots", "gauge",
+                   submaster.live_standby_copies);
+            metric("expected_standby_slots", "gauge",
+                   submaster.expected_standby_copies);
+            metric("under_replicated_partitions", "gauge",
+                   submaster.under_replicated_partitions);
+            metric("rebalance_paused_for_coverage", "gauge",
+                   submaster.rebalance_paused_for_coverage);
+            metric("snapshot_retry_exhausted_total", "counter",
+                   submaster.snapshot_retry_exhausted);
+            metric("snapshot_jobs_expired_total", "counter",
+                   submaster.snapshot_jobs_expired);
+            metric("snapshot_degraded_partitions", "gauge",
+                   submaster.snapshot_degraded_partitions);
+            metric("prune_backlog_batches", "gauge",
+                   submaster.prune_backlog_batches);
+            metric("assignments", "gauge", submaster.assignments);
+            metric("expected_assignments", "gauge",
+                   submaster.expected_assignments);
+            metric("handoffs_ready_total", "counter", submaster.handoffs_ready);
+            metric("handoff_duration_ms_total", "counter",
+                   submaster.handoff_duration_ms);
+            metric("handoffs_overdue_total", "counter",
+                   submaster.handoffs_overdue);
         }
     }
 

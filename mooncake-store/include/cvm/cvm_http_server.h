@@ -2,11 +2,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include <ylt/coro_http/coro_http_server.hpp>
 
+#include "cvm/cvm_types.h"
+#include "cvm/ha_policy.h"
 #include "types.h"
 #include "vsegment/partition_quota_planner.h"
 
@@ -24,6 +27,8 @@ class CvmHttpServer {
         std::string host = "0.0.0.0";
         uint16_t port = 0;
         std::string cluster_namespace;
+        bool fixed_partitions{true};
+        std::function<RebalancePreview()> preview_rebalance;
     };
 
     explicit CvmHttpServer(Config config);
@@ -40,20 +45,18 @@ class CvmHttpServer {
     // JSON，可能为空数组）。
     std::string GetSegmentViewJson() const;
 
-    // 聚合 cluster_meta（G）+ ring_slots/{rank} + reshard_intent/{rank} +
-    // 存活 masters，返回槽位组归属视图 JSON（排查「谁持有哪个 rank /
-    // 迁移卡在哪个阶段」的一站式观测点）。model_active=false 表示
-    // ring_slots 模型未启用（旧集群灰度回退中）。读取失败返回空串。
-    std::string GetRingSlotsViewJson() const;
+    // Returns a JSON view of assignments and rebalance state.
+    std::string GetPartitionAssignmentsJson() const;
 
     // 管理员发起 reshard（§16.16.7）：target 必须是存活成员且非当前
     // owner；写 reshard_intent（源自动取当前 owner）+ CAS kMigrating
     // 冻结源写。后续阶段（切 owner / 拉快照 / ack）由目标侧 driver 断点
-    // 续传。幂等：同一 (rank, target) 重复调用返回 OK。成功时 out_json
-    // 为响应体；校验失败 INVALID_PARAMS、rank 未分配 ETCD_KEY_NOT_EXIST、
+    // 续传。幂等：同一 (partition, target) 重复调用返回 OK。成功时 out_json
+    // 为响应体；校验失败 INVALID_PARAMS、partition 未分配 ETCD_KEY_NOT_EXIST、
     // 并发冲突 ETCD_TRANSACTION_FAIL。
-    ErrorCode TriggerReshard(uint32_t rank, const std::string& target_master_id,
-                             std::string& out_json);
+    ErrorCode TriggerReshard(uint32_t partition_id,
+                             const std::string& target_master_id,
+                             std::string& out_json, bool force = false);
 
     // 管理员在线规划并发布 vsegment 配额快照（等价 vsegment_quota_planner
     // 的自动发现 + --publish 路径；etcd_endpoints / cluster_namespace 取本
@@ -68,6 +71,10 @@ class CvmHttpServer {
 
    private:
     void InitRoutes();
+    ErrorCode UpdateControl(
+        const std::function<ErrorCode(RebalanceControl&)>& update);
+    ErrorCode QueueMigrations(const std::vector<PinnedPartition>& requests,
+                              bool pin);
 
     Config config_;
     std::unique_ptr<coro_http::coro_http_server> server_;

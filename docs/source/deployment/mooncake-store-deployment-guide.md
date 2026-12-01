@@ -475,6 +475,47 @@ snapshot root. It restores `latest`, then `fallback`, then a proven complete
 OpLog and replays only the suffix after the snapshot cursor. It remains
 non-serving if recovery cannot prove a complete state.
 
+### Submaster HA
+
+Start submasters with `--enable_ha=true`, `--ha_mode=submaster`,
+`--ha_backend_type=etcd`, and `--enable_oplog=true`. Use a shared
+`--cluster_id` and give each submaster a reachable address. Enable
+`--enable_oplog_snapshot=true` with a shared snapshot object store to add
+partition snapshots to OpLog and local checkpoint recovery. After three failed
+publication attempts for a job, the executor reports it as failed. The CVM
+leader releases its scheduling slot and gives the partition a one-minute
+cooldown before scheduling a new job.
+
+Submaster clusters use 1024 fixed partitions. CVM assigns them to registered
+members. Use `--expected_submaster_count` to set the minimum membership
+size used to calculate the control-plane quorum.
+
+To operate an existing rank-based namespace, set
+`MOONCAKE_ENABLE_LEGACY_SUBMASTER_LAYOUT=1` on the Submasters and clients
+that connect to it. The compatibility path reads the persisted rank group
+and hash counts. For namespaces created with a custom hash width, keep the
+original `MC_STORE_PARTITION_SLOT_COUNT` setting on all participants.
+If that namespace has no route table yet, clients read the
+rank assignments and derive the historic hash ring when those assignments
+are absent. The opt-in leaves fixed-layout namespaces on their route table.
+A newly initialized namespace always uses the fixed layout.
+
+Use `GET /partitions` for partition ownership and migration diagnostics.
+
+For `POST /rebalance?dry_run=true`, query the CVM leader. The JSON array
+contains up to one move from the latest scheduler evaluation.
+`X-Mooncake-Rebalance-Status` reports a pause, an incomplete view, a full
+migration budget, or other scheduling conditions. Automatic moves pause when
+live cross-host standby coverage falls below half of the configured copies.
+Manual migration and fault takeover continue under their normal rules.
+
+The master Prometheus endpoint exposes `ha_submaster_*` metrics. Assignment,
+standby coverage, and the observed prune backlog are leader gauges. Snapshot
+degradation is reported by the affected executor. Cold starts, blocked
+recoveries, failed snapshot jobs, and route handoff times are recorded as
+process counters. A cold start requires a valid durable cursor so the same
+partition stream can advance without overwriting earlier batches.
+
 ### Standby Bootstrap
 
 When a Standby starts, it follows this sequence:

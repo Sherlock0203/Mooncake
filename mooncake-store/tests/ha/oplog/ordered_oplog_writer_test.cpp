@@ -7,6 +7,7 @@
 #include <async_simple/coro/Lazy.h>
 #include <async_simple/executors/SimpleExecutor.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1232,6 +1233,90 @@ TEST(OrderedOpLogWriterFailureTest, NonRetryableFailureLatchesTerminalState) {
               state_after_stop->durable_prefix.last_seq);
     EXPECT_EQ(state->occurred_at_ms, state_after_stop->occurred_at_ms);
     EXPECT_EQ(1, terminal_callbacks);
+}
+
+TEST_F(OrderedOpLogWriterAwaitTest, RejectsFencedAndDamagedStreamsWithTheirErrors) {
+    OrderedOpLogWriterConfig config;
+    config.max_entries_per_batch = 4;
+    config.find_rejected_entries = [](const OpLogBatchRecord& batch) {
+        std::vector<RejectedOpLogEntry> rejected;
+        for (size_t i = 0; i < batch.entries.size(); ++i) {
+            if (batch.entries[i].cvm_partition_id == 1) {
+                rejected.push_back({i, ErrorCode::STALE_ROUTE});
+            } else if (batch.entries[i].cvm_partition_id == 3) {
+                rejected.push_back({i, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP});
+            }
+        }
+        return rejected;
+    };
+    writer_ = std::make_unique<OrderedOpLogWriter>(
+        config, [this](const OpLogBatchRecord& batch, const DurablePrefix& prefix) {
+            const auto contains = [&](uint32_t partition_id) {
+                return std::any_of(batch.entries.begin(), batch.entries.end(),
+                                   [partition_id](const auto& entry) {
+                                       return entry.cvm_partition_id == partition_id;
+                                   });
+            };
+            if (contains(3)) return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+            if (contains(1)) return ErrorCode::ETCD_TRANSACTION_FAIL;
+            return storage_.Write(batch, prefix);
+        });
+
+    auto first = writer_->Reserve();
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(writer_->Commit(std::move(*first), MakeEntry("first"), nullptr));
+    // The first commit seals an entire batch. Queue the mixed batch behind it
+    // before starting the worker, so no scheduling race affects grouping.
+    auto group = writer_->ReserveBatch(2);
+    ASSERT_TRUE(group);
+    auto fenced = MakeEntry("fenced");
+    fenced.cvm_partition_id = 1;
+    auto peer = MakeEntry("atomic-peer");
+    peer.cvm_partition_id = 2;
+    auto group_callbacks = std::make_shared<std::atomic<int>>(0);
+    auto dropped = writer_->CommitBatch(
+        std::move(*group), {fenced, peer},
+        [group_callbacks](const OpLogEntry&) { ++*group_callbacks; });
+    ASSERT_TRUE(dropped);
+    auto reserved_damage = writer_->Reserve();
+    ASSERT_TRUE(reserved_damage);
+    auto damaged = MakeEntry("damaged");
+    damaged.cvm_partition_id = 3;
+    auto bad = writer_->Commit(std::move(*reserved_damage), damaged, nullptr);
+    ASSERT_TRUE(bad);
+    auto independent = writer_->Reserve();
+    ASSERT_TRUE(independent);
+    auto healthy = MakeEntry("healthy");
+    healthy.cvm_partition_id = 2;
+    const auto retained =
+        writer_->Commit(std::move(*independent), healthy, nullptr);
+    ASSERT_TRUE(retained);
+    auto& dropped_waiter = Await(dropped->front().sequence_id());
+    auto& damaged_waiter = Await(bad->sequence_id());
+    auto& retained_waiter = Await(retained->sequence_id());
+    writer_->Start();
+
+    ExpectResult(dropped_waiter, ErrorCode::STALE_ROUTE);
+    ExpectResult(damaged_waiter, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    ExpectResult(retained_waiter, ErrorCode::OK);
+    auto late_damage = writer_->AwaitDurable(bad->sequence_id());
+    ExpectReadyResult(late_damage, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    auto late = writer_->AwaitDurable(dropped->back().sequence_id());
+    ExpectReadyResult(late, ErrorCode::STALE_ROUTE);
+    EXPECT_EQ(writer_->WaitDurable(dropped->back().sequence_id(),
+                                   std::chrono::milliseconds(10)),
+              ErrorCode::STALE_ROUTE);
+    EXPECT_TRUE(writer_->IsAccepting());
+    EXPECT_FALSE(writer_->GetTerminalState().has_value());
+    writer_->Stop();
+
+    const auto batches = storage_.Batches();
+    ASSERT_EQ(batches.size(), 2);
+    ASSERT_EQ(batches.back().entries.size(), 1);
+    EXPECT_EQ(batches.back().entries.front().object_key, "healthy");
+    EXPECT_EQ(group_callbacks->load(), 0);
+    EXPECT_TRUE(writer_->IsPartitionDrained(1));
+    EXPECT_TRUE(writer_->IsPartitionDrained(2));
 }
 
 TEST(OrderedOpLogWriterFailureTest, TransactionConflictBecomesFencedTerminal) {

@@ -102,24 +102,27 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
 
 BatchOpLogPruningCoordinator::BatchOpLogPruningCoordinator(
     HaKvBackend& backend, SnapshotObjectStore& object_store,
-    std::string cluster_id, std::string snapshot_root)
+    std::string cluster_id, std::string snapshot_root, std::string source_id)
     : backend_(backend),
       object_store_(object_store),
       cluster_id_(std::move(cluster_id)),
-      snapshot_root_(std::move(snapshot_root)) {}
+      snapshot_root_(std::move(snapshot_root)),
+      source_id_(std::move(source_id)) {}
 
 ErrorCode BatchOpLogPruningCoordinator::Run(
     const SnapshotMaintenanceLease& lease,
-    const std::function<bool()>& cancelled) {
+    const std::function<bool()>& cancelled, uint64_t max_floor,
+    const std::vector<KvCompare>& fences, bool delete_batches) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Prune);
-    const auto latest_key = ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
+    const auto latest_key =
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_, source_id_);
     const auto fallback_key =
-        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_);
     const auto floor_key =
-        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_, source_id_);
     const auto lock_key =
-        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_, source_id_);
     if (latest_key.empty() || snapshot_root_.empty() ||
         lease.lock_key() != lock_key || !backend_.SupportsTxn())
         return ErrorCode::INVALID_PARAMS;
@@ -147,9 +150,12 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
         ha::DecodeBatchOpLogSnapshotDescriptor(fallback);
     if (!latest_descriptor || !fallback_descriptor)
         return ErrorCode::INTERNAL_ERROR;
-    const uint64_t candidate = fallback_descriptor->last_included_batch_id;
-    if (latest_descriptor->snapshot_id == fallback_descriptor->snapshot_id ||
-        latest_descriptor->last_included_batch_id <= candidate) {
+    const uint64_t candidate =
+        std::min(max_floor, fallback_descriptor->last_included_batch_id);
+    if (candidate == 0 ||
+        latest_descriptor->snapshot_id == fallback_descriptor->snapshot_id ||
+        latest_descriptor->last_included_batch_id <=
+            fallback_descriptor->last_included_batch_id) {
         HAMetricManager::instance().record_snapshot_skip(
             HAMetricManager::SnapshotSkipReason::InvalidPair);
         return metric_timer.Success(ErrorCode::OK);
@@ -203,6 +209,7 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
                      .kind = floor_exists ? KvCompareKind::kValueEquals
                                           : KvCompareKind::kKeyNotExists,
                      .expected_value = old_floor}};
+    txn.compares.insert(txn.compares.end(), fences.begin(), fences.end());
     txn.puts.push_back({.key = floor_key, .value = std::to_string(candidate)});
     error = backend_.Txn(txn);
     if (error != ErrorCode::OK) return error;
@@ -214,9 +221,11 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
     // Even if the lease is lost now, this range has already been advertised to
     // readers. A crash or failed delete leaves the floor in place; a later
     // successful publication can safely repeat this bounded deletion.
-    if (stopped()) return metric_timer.Success(ErrorCode::OK);
-    const auto delete_error = OpLogBatchStorage(cluster_id_, backend_)
-                                  .DeleteBatchesThrough(candidate);
+    if (!delete_batches || stopped())
+        return metric_timer.Success(ErrorCode::OK);
+    const auto delete_error =
+        OpLogBatchStorage(cluster_id_, backend_, source_id_)
+            .DeleteBatchesThrough(candidate);
     metric_timer.error = static_cast<int64_t>(delete_error);
     return delete_error;
 }

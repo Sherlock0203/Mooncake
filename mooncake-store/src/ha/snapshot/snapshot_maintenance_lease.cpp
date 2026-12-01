@@ -7,9 +7,11 @@
 
 namespace mooncake {
 
-SnapshotMaintenanceLease::SnapshotMaintenanceLease(std::string cluster_id)
+SnapshotMaintenanceLease::SnapshotMaintenanceLease(std::string cluster_id,
+                                                   std::string source_id)
     : cluster_id_(std::move(cluster_id)),
-      lock_key_(ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_)) {}
+      lock_key_(
+          ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_, source_id)) {}
 
 SnapshotMaintenanceLease::SnapshotMaintenanceLease(
     std::string cluster_id, std::string owner_token, bool testing,

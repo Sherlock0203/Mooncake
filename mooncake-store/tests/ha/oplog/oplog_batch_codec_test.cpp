@@ -184,6 +184,22 @@ TEST(OpLogDurablePrefixCodecTest, RoundTripsNonZeroPrefix) {
     EXPECT_TRUE(reason.empty());
 }
 
+TEST(OpLogDurablePrefixCodecTest, SnapshotByteProgressIsOptional) {
+    const DurablePrefix prefix{.batch_id = 5, .last_seq = 100};
+    constexpr uint64_t bytes = 1536;
+    const auto encoded = EncodeDurablePrefix(prefix, &bytes);
+    DurablePrefix decoded;
+    uint64_t read_bytes = 0;
+    ASSERT_TRUE(DecodeDurablePrefix(encoded, &decoded, nullptr, &read_bytes));
+    EXPECT_EQ(decoded, prefix);
+    EXPECT_EQ(read_bytes, bytes);
+    EXPECT_TRUE(DecodeDurablePrefix(encoded, &decoded));
+    EXPECT_EQ(decoded, prefix);
+    ASSERT_TRUE(DecodeDurablePrefix(EncodeDurablePrefix(prefix), &decoded,
+                                    nullptr, &read_bytes));
+    EXPECT_EQ(read_bytes, 0);
+}
+
 TEST(OpLogDurablePrefixCodecTest, PreservesCanonicalEncoding) {
     const std::string encoded =
         R"({"batch_id":9,"last_seq":1024,"schema_version":1})";

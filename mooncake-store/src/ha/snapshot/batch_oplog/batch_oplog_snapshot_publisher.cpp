@@ -27,23 +27,28 @@ ErrorCode ReadPointer(HaKvBackend& backend, const std::string& key,
 }  // namespace
 
 BatchOpLogSnapshotPublisher::BatchOpLogSnapshotPublisher(HaKvBackend& backend,
-                                                         std::string cluster_id)
-    : backend_(backend), cluster_id_(std::move(cluster_id)) {}
+                                                         std::string cluster_id,
+                                                         std::string source_id)
+    : backend_(backend),
+      cluster_id_(std::move(cluster_id)),
+      source_id_(std::move(source_id)) {}
 
 ErrorCode BatchOpLogSnapshotPublisher::Publish(
     const SnapshotMaintenanceLease& lease, std::string_view descriptor_json,
-    std::optional<std::string>* expected_fallback) {
+    std::optional<std::string>* expected_fallback,
+    const std::vector<KvCompare>& fences) {
     if (!lease.IsHeld()) {
         return ErrorCode::ETCD_TRANSACTION_FAIL;
     }
     return PublishImpl(lease.owner_token(), descriptor_json, lease,
-                       expected_fallback);
+                       expected_fallback, fences);
 }
 
 ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
     std::string_view owner_token, std::string_view descriptor_json,
     const SnapshotMaintenanceLease& lease,
-    std::optional<std::string>* expected_fallback) {
+    std::optional<std::string>* expected_fallback,
+    const std::vector<KvCompare>& fences) {
     if (owner_token.empty() || !lease.IsHeld() || !backend_.SupportsTxn() ||
         cluster_id_.empty()) {
         return ErrorCode::INVALID_PARAMS;
@@ -60,11 +65,11 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
     }
 
     const std::string latest_key =
-        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_, source_id_);
     const std::string fallback_key =
-        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_);
     const std::string maintenance_key =
-        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_, source_id_);
     if (latest_key.empty() || fallback_key.empty() || maintenance_key.empty()) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -95,14 +100,20 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
 
     bool latest_valid = false;
     uint64_t latest_batch_id = 0;
+    ViewVersionId latest_epoch = 0;
     if (latest_exists) {
         auto decoded_latest = ha::DecodeBatchOpLogSnapshotDescriptor(latest);
         if (decoded_latest) {
             latest_valid = true;
             latest_batch_id = decoded_latest->last_included_batch_id;
+            latest_epoch = decoded_latest->producer_view_version;
         }
     }
-    if (latest_valid && candidate->last_included_batch_id <= latest_batch_id) {
+    if (latest_valid &&
+        (candidate->last_included_batch_id < latest_batch_id ||
+         (candidate->last_included_batch_id == latest_batch_id &&
+          (source_id_.empty() ||
+           candidate->producer_view_version <= latest_epoch)))) {
         return ErrorCode::ETCD_TRANSACTION_FAIL;
     }
     if (!latest_valid && fallback_valid &&
@@ -116,7 +127,11 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
     if (!lease.IsHeld()) {
         return ErrorCode::ETCD_TRANSACTION_FAIL;
     }
+    if (lease.lock_key() != maintenance_key) {
+        return ErrorCode::INVALID_PARAMS;
+    }
     KvTxn txn;
+    txn.compares = fences;
     txn.compares.push_back({.key = maintenance_key,
                             .kind = KvCompareKind::kValueEquals,
                             .expected_value = std::string(owner_token)});

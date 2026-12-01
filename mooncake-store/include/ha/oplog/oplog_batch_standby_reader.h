@@ -18,6 +18,7 @@ enum class OpLogBatchStandbyPollDisposition {
     RETRYABLE,
     REBOOTSTRAP_REQUIRED,
     FATAL,
+    WAITING_FOR_SUFFIX,
 };
 
 struct OpLogBatchStandbyPollResult {
@@ -38,10 +39,13 @@ class OpLogBatchStandbyReader {
                             OpLogApplier& applier,
                             std::string source_id = std::string());
 
-    OpLogBatchStandbyPollResult PollOnce(size_t max_batches = 1024);
+    OpLogBatchStandbyPollResult PollOnce(size_t max_batches = 1024,
+                                         bool serializable = false);
     // Seed the reader after a materialized snapshot. The next poll starts at
-    // cursor.batch_id + 1 and validates the complete suffix.
-    ErrorCode SetBaselineCursor(const DurablePrefix& cursor);
+    // cursor.batch_id + 1 and validates the complete suffix. A partition
+    // without its first write can seed an empty cursor before a prefix exists.
+    ErrorCode SetBaselineCursor(const DurablePrefix& cursor,
+                                bool durable_prefix_present = true);
     ErrorCode ReadProducerView(ViewVersionId& producer_view_version) const {
         return storage_.ReadProducerView(producer_view_version);
     }
@@ -50,7 +54,8 @@ class OpLogBatchStandbyReader {
     }
 
    private:
-    OpLogBatchStandbyPollResult PollBatches(size_t max_batches, uint64_t floor);
+    OpLogBatchStandbyPollResult PollBatches(size_t max_batches, uint64_t floor,
+                                            bool serializable);
     OpLogBatchStorage storage_;
     OpLogApplier& applier_;
     bool batch_format_seen_{false};

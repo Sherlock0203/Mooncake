@@ -1,25 +1,36 @@
 #include "cvm/cvm_controller.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
-#include <random>
+#include <queue>
 #include <set>
+#include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 #include <glog/logging.h>
 
+#include "config/client_host_identity_config.h"
 #include "cvm/cvm_http_server.h"
 #include "cvm/cvm_keys.h"
 #include "cvm/cvm_service_delegate.h"
 #include "cvm/etcd_view_store.h"
-#include "cvm/slot_hash.h"
+#include "cvm/ha_policy.h"
+#include "cvm/inter_master_rpc.h"
+#include "cvm/legacy_partition_layout.h"
 #include "etcd_helper.h"
+#include "ha/oplog/oplog_batch_codec.h"
+#include "ha_metric_manager.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 
 namespace mooncake {
 namespace cvm {
@@ -28,13 +39,150 @@ namespace {
 
 constexpr int kWatchEventBroken = 2;
 constexpr int kWatchStopTimeoutMs = 1000;
-constexpr int kKeepAliveReadyTimeoutMs = 1000;
+constexpr auto kPartitionAssignmentsReconcileInterval =
+    std::chrono::minutes(10);
 
 // 晋升超时兜底（§16.15.8 liveness backstop）：primary 死亡持续超过该
 // 时长后，本机可越过 standby 优先级直接 CAS 接管。取值须显著大于正常
 // 晋升窗口（lease TTL 3s + sync 5s），30s ≈ 6 倍冗余，避免与正常晋升
 // 竞争；安全性由 epoch CAS 单赢家承担。
 constexpr auto kDeadPrimaryTakeoverTimeout = std::chrono::seconds(30);
+constexpr auto kLeaderProbeInterval = std::chrono::milliseconds(500);
+constexpr auto kStaticWriteBudget = std::chrono::seconds(60);
+constexpr auto kRebalanceInflightTimeout = std::chrono::minutes(10);
+constexpr auto kRebalanceFailureWindow = std::chrono::hours(1);
+constexpr size_t kRebalanceMaxFailures = 3;
+
+using CvmCompare = EtcdHelper::TxnCompareKind;
+
+EtcdHelper::TxnCompare RegistrationCompare(const std::string& ns,
+                                           const std::string& id,
+                                           EtcdRevisionId term) {
+    return {MasterRegistrationKey(ns, id),
+            term > 0 ? CvmCompare::kCreateRevisionEquals
+                     : CvmCompare::kKeyNotExists,
+            {}, term};
+}
+
+// A replay gap remains relevant across ordinary owner changes. A cold reset
+// changes the history generation and old reports no longer describe it.
+bool IsCurrentReplayGap(const PartitionAssign& assignment, uint64_t epoch) {
+    return epoch > 0 && epoch >= assignment.cold_epoch &&
+           epoch <= assignment.epoch;
+}
+
+struct StandbyGapState {
+    bool history_lost{false};
+    EtcdHelper::TxnCompare compare;
+};
+
+tl::expected<StandbyGapState, ErrorCode> ReadStandbyGap(
+    const std::string& ns, const PartitionAssign& assignment,
+    const std::string& standby) {
+    const auto key = PartitionSnapshotGapKey(ns, assignment.partition_id, standby);
+    std::string raw;
+    EtcdRevisionId mod_revision = 0, read_revision = 0;
+    const auto error = EtcdHelper::GetRevisioned(
+        key, false, raw, mod_revision, read_revision);
+    if (error == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        return StandbyGapState{false, {key, CvmCompare::kKeyNotExists}};
+    }
+    if (error != ErrorCode::OK) return tl::unexpected(error);
+    uint64_t epoch = 0;
+    const auto last = raw.data() + raw.size();
+    const auto parsed = std::from_chars(raw.data(), last, epoch);
+    if (parsed.ec != std::errc{} || parsed.ptr != last || mod_revision <= 0) {
+        return tl::unexpected(ErrorCode::DESERIALIZE_FAIL);
+    }
+    return StandbyGapState{
+        IsCurrentReplayGap(assignment, epoch),
+        {key, CvmCompare::kModRevisionEquals, {}, mod_revision}};
+}
+
+bool StandbyNearDurable(const std::string& ns, const PartitionAssign& assignment,
+                        const std::string& standby, uint64_t max_lag,
+                        EtcdHelper::TxnCompare* recovery_prefix = nullptr,
+                        const StandbyGapState* observed_gap = nullptr) {
+    if (observed_gap) {
+        if (observed_gap->history_lost) return false;
+    } else {
+        const auto gap = ReadStandbyGap(ns, assignment, standby);
+        if (!gap || gap->history_lost) return false;
+    }
+    const auto partition_id = assignment.partition_id;
+    std::string raw;
+    EtcdRevisionId revision = 0;
+    const auto durable =
+        BuildDurablePrefixKey(ns, PartitionOpLogSourceId(partition_id));
+    const auto err =
+        EtcdHelper::Get(durable.data(), durable.size(), raw, revision);
+    if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        return recovery_prefix == nullptr;
+    }
+    DurablePrefix prefix;
+    if (err != ErrorCode::OK || !DecodeDurablePrefix(raw, &prefix) ||
+        ((prefix.batch_id == 0) != (prefix.last_seq == 0)) ||
+        prefix.batch_id > prefix.last_seq) {
+        return false;
+    }
+    if (recovery_prefix) {
+        if (prefix.batch_id == 0) return false;
+        *recovery_prefix = {durable, CvmCompare::kValueEquals, raw};
+    }
+    const auto progress = PartitionStandbyProgressKey(ns, partition_id, standby);
+    if (EtcdHelper::Get(progress.data(), progress.size(), raw, revision) !=
+        ErrorCode::OK) {
+        return prefix.batch_id == 0;
+    }
+    uint64_t applied = 0;
+    const auto parsed =
+        std::from_chars(raw.data(), raw.data() + raw.size(), applied);
+    return parsed.ec == std::errc() && parsed.ptr == raw.data() + raw.size() &&
+           (applied >= prefix.batch_id || prefix.batch_id - applied <= max_lag);
+}
+
+bool ReceiverMountReady(const std::string& ns, const std::string& donor,
+                        const std::string& receiver) {
+    std::vector<std::pair<std::string, MountEntry>> mounts;
+    ViewVersionId revision = 0;
+    if (EtcdViewStore::LoadAllMountEntries(ns, mounts, revision) !=
+        ErrorCode::OK) {
+        return false;
+    }
+    std::set<std::string> have;
+    for (const auto& [id, entry] : mounts) {
+        if (id == receiver) {
+            have.insert(entry.segment_id);
+        }
+    }
+    if (std::any_of(mounts.begin(), mounts.end(), [&](const auto& item) {
+            return item.first == donor && !have.count(item.second.segment_id);
+        })) {
+        return false;
+    }
+    std::string activity;
+    const auto key = VSegmentMountActivityKey(ns);
+    const auto err =
+        EtcdHelper::Get(key.data(), key.size(), activity, revision);
+    if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        return true;
+    }
+    int64_t last = 0;
+    const auto parsed = std::from_chars(
+        activity.data(), activity.data() + activity.size(), last);
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    return err == ErrorCode::OK && parsed.ec == std::errc() &&
+           parsed.ptr == activity.data() + activity.size() &&
+           now - last >= 1000;
+}
+
+int64_t SteadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // 逗号拼接 id 列表，空时返回 "[]"，用于 membership change 日志字段。
 std::string JoinIds(const std::vector<std::string>& ids) {
@@ -48,79 +196,6 @@ std::string JoinIds(const std::vector<std::string>& ids) {
     return out.empty() ? "[]" : out;
 }
 
-// 确定性兼管者推导（§16.8.1 兼管者定义 / §16.8.3 自愈指定）：rank 的
-// 兼管者 = 小于 rank 的最大合法记录的 primary；无下界（rank0 断链）则
-// 大于 rank 的最小合法记录的 primary。两个消费点（缺 rank 补建 /
-// 兼管自愈）必须从同一快照推导同一兼管者（单一写者前提），收拢为唯一
-// 实现防两份推导漂移。合法性判定的差异显式参数化：
-//   members == nullptr —— 记录存在即合法（缺 rank 补建，不查存活）；
-//   members != nullptr —— primary 非空且存活（自愈要求接管者有 serving
-//                        能力，与原散落实现逐条对照保真）。
-// max_rank_exclusive：回退段（断链向上找）的 rank 上界。补建传
-// group_count（排除跨代残留记录，原实现边界）；自愈传 uint32_t 最大值
-// （原实现遍历全量记录，无上界）。
-std::string FindCaretakerPrimary(
-    const RingSlotsView& view, uint32_t rank, uint32_t max_rank_exclusive,
-    const std::vector<MasterRegistration>* members) {
-    std::string caretaker;
-    // assigns 按 rank 升序（BuildRingSlotsView 保证）：倒序扫描命中即
-    // 「小于 rank 的最大合法记录」。
-    for (auto it = view.assigns().rbegin(); it != view.assigns().rend();
-         ++it) {
-        if (it->rank >= rank) {
-            continue;
-        }
-        if (members != nullptr &&
-            (it->primary_id.empty() ||
-             !IsMemberAlive(*members, it->primary_id))) {
-            continue;
-        }
-        caretaker = it->primary_id;
-        break;
-    }
-    if (!caretaker.empty()) {
-        return caretaker;
-    }
-    // 断链回退：大于 rank 的最小合法记录（升序扫描命中即取）。
-    for (const auto& b : view.assigns()) {
-        if (b.rank <= rank || b.rank >= max_rank_exclusive) {
-            continue;
-        }
-        if (members != nullptr &&
-            (b.primary_id.empty() ||
-             !IsMemberAlive(*members, b.primary_id))) {
-            continue;
-        }
-        caretaker = b.primary_id;
-        break;
-    }
-    return caretaker;
-}
-
-// 补位阶段方法的三态结果（阶段方法模式：外壳据此决定终止或继续下一阶段）。
-//   kStepNoCandidate —— 本阶段无适用 rank，落到下一阶段；
-//   kStepDone        —— 本阶段已产生 etcd 写入（外壳返回 true 触发刷新）；
-//   kStepAbort       —— 已处理一个候选但未写入（单周期单次动作，下周期重判）。
-enum StepOutcome {
-    kStepNoCandidate = 0,
-    kStepDone = 1,
-    kStepAbort = 2,
-};
-
-// 补位阶段/归属推进路径索引（LogStepOutcome / last_phase_outcome_ 用）：
-// 0-3 为补位四阶段（TryAssignRankForSelf 拆分），4-5 为同一
-// ReconcileRole 周期内的另外两条归属推进路径（晋升 / 兼管自愈），
-// 6 为已归属成员环互备配对（JoinAsStandbyRing，互备 1.1）。
-enum AssignPhase {
-    kPhaseRepair = 0,
-    kPhaseClaimDead = 1,
-    kPhaseClaimCaretaker = 2,
-    kPhaseJoinStandby = 3,
-    kPhasePromote = 4,
-    kPhaseTakeover = 5,
-    kPhaseJoinStandbyRing = 6,
-};
-
 // 环互备配对总开关实现（MC_STANDBY_MUTUAL_PAIRING，互备分步交付的灰度
 // 闸门）：OFF 时已归属成员保持现状（不配对、不回放），与未启用本特性
 // 行为等价。必须在互备回放运行时（1.3）部署后才可开启——否则空
@@ -132,10 +207,10 @@ bool MutualPairingToggleEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("MC_STANDBY_MUTUAL_PAIRING");
         if (value == nullptr) {
-            return false;
+            return true;
         }
         const std::string v(value);
-        return v == "1" || v == "true" || v == "on";
+        return v != "0" && v != "false" && v != "off";
     }();
     return enabled;
 }
@@ -153,7 +228,7 @@ std::string HostOfAddress(const std::string& address) {
 
 // 跨机判定（环互备配对用）：两个 master_id 的 address host 是否相同。
 // 任一地址缺失或 host 提取失败时保守返回 true（按同机处理 → 顺延候选），
-// 宁可不配对也不冒双 rank 同故障域的风险。已知局限：同节点以不同别名
+// 宁可不配对也不冒双 partition 同故障域的风险。已知局限：同节点以不同别名
 //（hostname vs IP）注册会绕过判定，跨机约束按注册 address 字面一致性
 // 生效。
 bool SamePrimaryHost(const std::string& lhs, const std::string& rhs,
@@ -163,12 +238,8 @@ bool SamePrimaryHost(const std::string& lhs, const std::string& rhs,
     if (lit == address_by_master.end() || rit == address_by_master.end()) {
         return true;  // 地址缺失：保守按同机
     }
-    const std::string lhs_host = HostOfAddress(lit->second);
-    const std::string rhs_host = HostOfAddress(rit->second);
-    if (lhs_host.empty() || rhs_host.empty()) {
-        return true;  // 提取失败：保守按同机
-    }
-    return lhs_host == rhs_host;
+    return lit->second.empty() || rit->second.empty() ||
+           lit->second == rit->second;
 }
 
 }  // namespace
@@ -179,14 +250,15 @@ CvmController::CvmController(Config config) : config_(std::move(config)) {
 
 CvmController::~CvmController() { Stop(); }
 
-void CvmController::SetSlotsChangedCallback(std::function<void()> callback) {
-    std::lock_guard<std::mutex> lock(slots_changed_mutex_);
-    slots_changed_callback_ = std::move(callback);
+void CvmController::SetPartitionsChangedCallback(
+    std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(partitions_changed_mutex_);
+    partitions_changed_callback_ = std::move(callback);
 }
 
-void CvmController::NotifySlotsChanged() {
-    std::lock_guard<std::mutex> lock(slots_changed_mutex_);
-    if (slots_changed_callback_) slots_changed_callback_();
+void CvmController::NotifyPartitionsChanged() {
+    std::lock_guard<std::mutex> lock(partitions_changed_mutex_);
+    if (partitions_changed_callback_) partitions_changed_callback_();
 }
 
 void CvmController::SetDelegate(CvmServiceDelegate* delegate) {
@@ -198,16 +270,6 @@ ErrorCode CvmController::Start() {
         return ErrorCode::OK;
     }
 
-    const uint32_t effective_group_count =
-        std::max<uint32_t>(1, config_.submaster_count);
-    if (effective_group_count > SlotCount()) {
-        LOG(ERROR) << "CvmController::Start invalid partition config: "
-                   << "submaster_count=" << config_.submaster_count
-                   << ", slot_count=" << SlotCount()
-                   << ". slot_count must be at least submaster_count.";
-        return ErrorCode::INVALID_PARAMS;
-    }
-
     LOG(INFO) << "CvmController::Start begin: cluster_namespace="
               << config_.cluster_namespace << ", master_id="
               << config_.master_id << ", address=" << config_.address
@@ -215,14 +277,61 @@ ErrorCode CvmController::Start() {
               << ", registration_lease_ttl_sec="
               << config_.registration_lease_ttl_sec << ", http_host="
               << config_.http_host << ", http_port=" << config_.http_port
-              << ", submaster_count=" << config_.submaster_count
-              << ", slot_count=" << SlotCount()
               << ", sync_interval_ms=" << config_.sync_interval.count();
+
+    PartitionLayout existing;
+    ViewVersionId meta_version = 0;
+    const auto meta_err = EtcdViewStore::LoadClusterMeta(
+        config_.cluster_namespace, existing, meta_version);
+    if (meta_err != ErrorCode::OK &&
+        meta_err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+        LOG(ERROR) << "CVM cannot open persisted partition layout: " << meta_err
+                   << ", legacy_layout_enabled="
+                   << LegacySubmasterLayoutEnabled();
+        return meta_err;
+    }
+    if (meta_err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        // An interrupted or unversioned namespace must not be initialized over
+        // existing placement or OpLog data.
+        const std::string prefixes[] = {
+            AssignmentPrefix(config_.cluster_namespace),
+            AssignmentPrefix(config_.cluster_namespace, false),
+            "/oplog/" + config_.cluster_namespace + "/"};
+        for (const auto& prefix : prefixes) {
+            std::string first;
+            const auto err = EtcdHelper::GetFirstKeyWithPrefix(
+                prefix.data(), prefix.size(), first);
+            if (err == ErrorCode::OK) {
+                const auto latest = EtcdViewStore::LoadClusterMeta(
+                    config_.cluster_namespace, existing, meta_version);
+                if (latest == ErrorCode::OK) break;
+                if (latest != ErrorCode::ETCD_KEY_NOT_EXIST) return latest;
+                LOG(ERROR) << "CVM layout metadata missing for " << prefix;
+                return ErrorCode::INVALID_VERSION;
+            }
+            if (err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+                return err;
+            }
+        }
+    }
+
+    if (!existing.fixed_partitions() &&
+        existing.legacy_hash_partition_count != LegacyPartitionCount()) {
+        LOG(ERROR) << "Legacy CVM hash partition count does not match cluster "
+                      "metadata";
+        return ErrorCode::INVALID_PARAMS;
+    }
+    layout_ = existing;
+    LOG(INFO) << "CVM partition layout, master_id=" << config_.master_id
+              << ", fixed=" << layout_.fixed_partitions()
+              << ", assignment_count=" << layout_.assignment_count();
 
     // NOTE: the etcd client is a process-global singleton (EtcdHelper); the
     // embedding master is responsible for connecting it before Start().
+    EtcdLeaseId granted_lease = 0;
     ErrorCode err = EtcdHelper::GrantLease(config_.registration_lease_ttl_sec,
-                                           lease_id_);
+                                           granted_lease);
+    lease_id_.store(granted_lease);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "CvmController::Start GrantLease failed: err=" << err
                    << ", cluster_namespace=" << config_.cluster_namespace
@@ -232,11 +341,14 @@ ErrorCode CvmController::Start() {
                    << " (etcd client may not be connected yet)";
         return err;
     }
-    LOG(INFO) << "CvmController::Start GrantLease ok: lease_id=" << lease_id_;
+    LOG(INFO) << "CvmController::Start GrantLease ok: lease_id=" << lease_id_.load();
 
     MasterRegistration reg;
     reg.master_id = config_.master_id;
     reg.address = config_.address;
+    reg.host_id =
+        ClientHostIdentityConfig::FromEnvironment(config_.address).host_id;
+    reg.availability_zone = config_.availability_zone;
     reg.role = static_cast<int32_t>(config_.role);
     reg.registered_at_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -245,107 +357,56 @@ ErrorCode CvmController::Start() {
     LOG(INFO) << "CvmController::Start registering master: master_id="
               << reg.master_id << ", address=" << reg.address << ", role="
               << reg.role << ", cluster_namespace=" << config_.cluster_namespace
-              << ", lease_id=" << lease_id_;
+              << ", lease_id=" << lease_id_.load();
+    EtcdRevisionId revision = 0;
+    const auto registration_sent = SteadyNowMs();
     err = EtcdViewStore::RegisterMaster(config_.cluster_namespace, reg,
-                                        lease_id_);
+                                        lease_id_.load(), &revision);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "CvmController::Start RegisterMaster failed: err=" << err
                    << ", master_id=" << reg.master_id << ", address="
                    << reg.address << ", role=" << reg.role
                    << ", cluster_namespace=" << config_.cluster_namespace
-                   << ", lease_id=" << lease_id_;
-        (void)EtcdHelper::RevokeLease(lease_id_);
+                   << ", lease_id=" << lease_id_.load();
+        (void)EtcdHelper::RevokeLease(lease_id_.load());
         return err;
     }
     LOG(INFO) << "CvmController::Start RegisterMaster ok: master_id="
               << reg.master_id;
 
-    // Persist the cluster-wide ring config (§15.3). Idempotent: submaster_count
-    // is a static deployment constant, so concurrent writes converge to the
-    // same value. Clients read this to locally derive the primary ring.
-    // §16.8: slot_group_count (G) 一经 bootstrap 定型恒不变——重启回写必须
-    // 读旧值保留，否则会把 G 冲回默认值（新模型下等价于全量段界重划）。
-    // fail-safe：Load 失败（etcd 抖动）时跳过本次回写，宁可不更新
-    // submaster_count，也不能在未知旧 G 的情况下盲写覆盖。
-    RingMeta ring_meta;
-    ring_meta.submaster_count = config_.submaster_count;
-    ring_meta.slot_count = SlotCount();
-    bool ring_meta_valid = true;
-    {
-        RingMeta existing;
-        ViewVersionId meta_version = 0;
-        const ErrorCode meta_err = EtcdViewStore::LoadClusterMeta(
-            config_.cluster_namespace, existing, meta_version);
-        if (meta_err == ErrorCode::OK) {
-            if (existing.slot_count != SlotCount()) {
-                LOG(ERROR)
-                    << "CvmController::Start slot count mismatch: cluster="
-                    << existing.slot_count << ", local=" << SlotCount()
-                    << ", env=" << kSlotCountEnv
-                    << ". Use the same value on every master and client; "
-                       "changing it requires a fresh cluster namespace.";
-                (void)EtcdHelper::RevokeLease(lease_id_);
-                return ErrorCode::INVALID_PARAMS;
-            }
-            if (std::max<uint32_t>(1, existing.slot_group_count) >
-                SlotCount()) {
-                LOG(ERROR) << "CvmController::Start invalid cluster metadata: "
-                           << "slot_group_count="
-                           << existing.slot_group_count
-                           << ", slot_count=" << SlotCount();
-                (void)EtcdHelper::RevokeLease(lease_id_);
-                return ErrorCode::INVALID_PARAMS;
-            }
-            ring_meta.slot_group_count = existing.slot_group_count;
-        } else if (meta_err == ErrorCode::ETCD_KEY_NOT_EXIST) {
-            // 新集群首启：meta 尚未创建，正常写入（G 默认 0，随后由
-            // TryBootstrapRingSlots 定型）。
-        } else {
-            // etcd 抖动：旧 G 未知，跳过本次回写——宁可 meta 里的
-            // submaster_count 暂旧，不可盲写覆盖 G。
-            LOG(WARNING) << "CvmController::Start LoadClusterMeta failed ("
-                         << meta_err << "), skip SaveClusterMeta to avoid "
-                                        "clobbering G";
-            ring_meta_valid = false;
-        }
-    }
-    if (ring_meta_valid) {
-        err = EtcdViewStore::SaveClusterMeta(config_.cluster_namespace,
-                                             ring_meta);
-    } else {
-        err = ErrorCode::OK;  // 已存在，无需回写
-    }
-    if (err != ErrorCode::OK) {
-        LOG(WARNING) << "CvmController::Start SaveClusterMeta failed: err="
-                     << err << ", cluster_namespace=" << config_.cluster_namespace
-                     << ", submaster_count=" << config_.submaster_count
-                     << " (clients may fall back to stale ring until retried)";
-    } else {
-        LOG(INFO) << "CvmController::Start SaveClusterMeta ok: submaster_count="
-                  << config_.submaster_count
-                  << ", slot_count=" << ring_meta.slot_count;
-    }
-
     masters_watch_state_ = std::make_unique<WatchState>();
-    ring_slots_watch_state_ = std::make_unique<WatchState>();
+    partition_watch_state_ = std::make_unique<WatchState>();
     // 初始缓存先于 watch 建立：watch 只关注未来变更（start_revision=0），
     // 没有初始 Load 会漏掉启动前已存在的归属状态。
-    RefreshRingSlotsCache();
+    registration_revision_.store(revision);
+    last_keepalive_ok_ms_.store(registration_sent);
     running_.store(true);
-
     keepalive_thread_ = std::thread([this]() { KeepaliveLoop(); });
+    RefreshPartitionAssignmentsCache();
     masters_watch_thread_ = std::thread([this]() { MastersWatchLoop(); });
-    ring_slots_watch_thread_ =
-        std::thread([this]() { RingSlotsWatchLoop(); });
+    partition_watch_thread_ =
+        std::thread([this]() { PartitionAssignmentsWatchLoop(); });
+    HAMetricManager::instance().update_submaster_runtime(
+        [](auto& metrics) { metrics.enabled = true; });
     membership_thread_ = std::thread([this]() { MembershipLoop(); });
+    leader_thread_ = std::thread([this]() { LeaderLoop(); });
+    if (layout_.fixed_partitions() && config_.enable_snapshots) {
+        prune_thread_ = std::thread([this]() { PruneLoop(); });
+    }
+    if (config_.allow_static_writes) {
+        health_thread_ = std::thread([this]() { HealthLoop(); });
+    }
     LOG(INFO) << "CvmController::Start started "
-                 "keepalive/masters_watch/ring_slots_watch/membership threads";
+                 "keepalive/masters_watch/partition_watch/membership/leader "
+                 "threads";
 
     if (config_.http_port != 0) {
         CvmHttpServer::Config http_cfg;
         http_cfg.host = config_.http_host;
         http_cfg.port = config_.http_port;
         http_cfg.cluster_namespace = config_.cluster_namespace;
+        http_cfg.fixed_partitions = layout_.fixed_partitions();
+        http_cfg.preview_rebalance = [this] { return GetRebalancePreview(); };
         LOG(INFO) << "CvmController::Start starting CvmHttpServer: host="
                   << http_cfg.host << ", port=" << http_cfg.port;
         http_server_ = std::make_unique<CvmHttpServer>(http_cfg);
@@ -372,51 +433,62 @@ void CvmController::Stop() {
 
     running_.store(false);
 
-    CancelMastersWatchAndWait();
-    CancelRingSlotsWatchAndWait();
-
     if (masters_watch_state_) {
         std::lock_guard<std::mutex> lock(masters_watch_state_->mutex);
         masters_watch_state_->cv.notify_all();
     }
-    if (ring_slots_watch_state_) {
-        std::lock_guard<std::mutex> lock(ring_slots_watch_state_->mutex);
-        ring_slots_watch_state_->cv.notify_all();
+    if (partition_watch_state_) {
+        std::lock_guard<std::mutex> lock(partition_watch_state_->mutex);
+        partition_watch_state_->cv.notify_all();
     }
 
-    if (keepalive_thread_.joinable()) {
-        (void)EtcdHelper::CancelKeepAlive(lease_id_);
-        keepalive_thread_.join();
+    {
+        std::lock_guard<std::mutex> lock(membership_mutex_);
+        membership_cv_.notify_all();
     }
+    {
+        std::lock_guard<std::mutex> lock(leader_cv_mutex_);
+        leader_wake_ = true;
+    }
+    leader_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(prune_mutex_);
+        prune_cv_.notify_all();
+    }
+
     if (masters_watch_thread_.joinable()) {
         masters_watch_thread_.join();
     }
-    if (ring_slots_watch_thread_.joinable()) {
-        ring_slots_watch_thread_.join();
+    if (partition_watch_thread_.joinable()) {
+        partition_watch_thread_.join();
     }
     if (membership_thread_.joinable()) {
-        membership_cv_.notify_all();
         membership_thread_.join();
     }
+    if (leader_thread_.joinable()) {
+        leader_thread_.join();
+    }
+    if (prune_thread_.joinable()) {
+        prune_thread_.join();
+    }
+    if (keepalive_thread_.joinable()) {
+        keepalive_thread_.join();
+    }
+    if (health_thread_.joinable()) {
+        health_thread_.join();
+    }
+    is_leader_.store(false);
 
     if (http_server_) {
         http_server_->Stop();
         http_server_.reset();
     }
 
-    (void)EtcdHelper::RevokeLease(lease_id_);
+    (void)EtcdHelper::RevokeLease(lease_id_.load());
     masters_watch_state_.reset();
-    ring_slots_watch_state_.reset();
+    partition_watch_state_.reset();
     LOG(INFO) << "CvmController::Stop ok: master_id=" << config_.master_id
-              << ", lease_id=" << lease_id_;
-}
-
-void CvmController::CancelMastersWatchAndWait() {
-    if (masters_watch_armed_.exchange(false)) {
-        (void)EtcdViewStore::CancelWatchMasters(config_.cluster_namespace);
-        (void)EtcdViewStore::WaitWatchMastersStopped(config_.cluster_namespace,
-                                                     kWatchStopTimeoutMs);
-    }
+              << ", lease_id=" << lease_id_.load();
 }
 
 void CvmController::MastersWatchLoop() {
@@ -437,7 +509,6 @@ void CvmController::MastersWatchLoop() {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             continue;
         }
-        masters_watch_armed_.store(true);
 
         // Go 侧 watch 是持久 watch（一次注册，持续派发事件），普通事件后
         // 不会自动注销；仅在真正断开（broken）时才需要重新 arm。因此用内层
@@ -457,97 +528,140 @@ void CvmController::MastersWatchLoop() {
             masters_watch_state_->broken = false;
             lock.unlock();
 
-            // 成员增删（lease 过期）→ 先探测成员集变化并记录日志，再重算角色。
-            std::vector<MasterRegistration> members;
-            if (LoadRankedMembers(members)) {
-                LogMembershipChange(members);
+            // The election waiter follows only its predecessor. Other
+            // membership events refresh local data-plane dependencies.
+            if (IsLeader()) {
+                NotifyRebalanceControlChanged();
             }
-            ReconcileRole();
             // 成员集变化：即使本机角色不变（仍是 standby），也要通知 delegate
             // 重新从最新成员列表本地推导回放源（替代已删除的 kv_view watch）。
             if (delegate_) {
                 delegate_->OnMembershipChanged();
             }
-            NotifySlotsChanged();
+            NotifyPartitionsChanged();
 
             if (broken) {
-                // watch 已断开（goroutine 已自清理并退出），退出内层循环
-                // 重新 arm；普通事件则继续等待下一个事件。
+                // 清理已断开的 watch 后重新注册。
                 break;
             }
         }
+        (void)EtcdViewStore::StopWatchMasters(config_.cluster_namespace,
+                                             kWatchStopTimeoutMs);
     }
 }
 
-void CvmController::CancelRingSlotsWatchAndWait() {
-    if (ring_slots_watch_armed_.exchange(false)) {
-        (void)EtcdViewStore::CancelWatchRingSlots(config_.cluster_namespace);
-        (void)EtcdViewStore::WaitWatchRingSlotsStopped(
-            config_.cluster_namespace, kWatchStopTimeoutMs);
-    }
-}
-
-void CvmController::RingSlotsWatchLoop() {
+void CvmController::PartitionAssignmentsWatchLoop() {
     while (running_.load()) {
-        {
-            std::lock_guard<std::mutex> lock(ring_slots_watch_state_->mutex);
-            ring_slots_watch_state_->dirty = false;
-            ring_slots_watch_state_->broken = false;
-        }
-
-        // start_revision=0 → 只关注未来的 owner 切换（晋升 CAS / reshard
-        // 状态翻转）。初始状态由 Start 时的 RefreshRingSlotsCache 建立。
-        ErrorCode err = EtcdViewStore::WatchRingSlots(
-            config_.cluster_namespace, /*start_revision=*/0,
-            ring_slots_watch_state_.get(), &CvmController::WatchCallback);
-        if (err != ErrorCode::OK) {
-            LOG(WARNING) << "CvmController arm ring_slots watch failed: "
-                         << err;
+        if (!RefreshPartitionAssignmentsCache()) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             continue;
         }
-        ring_slots_watch_armed_.store(true);
-
-        // 与 MastersWatchLoop 同构：持久 watch 普通事件不注销，仅 broken
-        //（goroutine 已自清理退出）才退出内层循环重 arm，避免重复注册同
-        // 前缀触发 "already being watched" 刷屏。
-        while (running_.load()) {
-            std::unique_lock<std::mutex> lock(
-                ring_slots_watch_state_->mutex);
-            ring_slots_watch_state_->cv.wait(lock, [this] {
-                return ring_slots_watch_state_->dirty || !running_.load();
-            });
-            if (!running_.load()) {
-                break;
-            }
-
-            const bool broken = ring_slots_watch_state_->broken;
-            ring_slots_watch_state_->dirty = false;
-            ring_slots_watch_state_->broken = false;
-            lock.unlock();
-
-            // owner 切换 → 全量重拉缓存（G <= 16384 条，量级安全）。
-            // 幽灵写防护（§16.14.6）：本 refresh 让本机「不再是 owner」的
-            // 判定即时生效。
-            RefreshRingSlotsCache();
-            NotifySlotsChanged();
-
-            if (broken) {
-                break;
-            }
+        if (!running_.load()) {
+            break;
         }
+        ReconcileRole();
+        NotifyPartitionsChanged();
+        NotifyRebalanceControlChanged();
+        {
+            std::lock_guard<std::mutex> lock(partition_watch_state_->mutex);
+            partition_watch_state_->dirty = false;
+            partition_watch_state_->broken = false;
+        }
+        const auto err = EtcdViewStore::WatchPartitionAssignments(
+            config_.cluster_namespace, GetCachedAssignmentRevision() + 1, this,
+            &CvmController::PartitionAssignmentWatchCallback,
+            layout_.fixed_partitions());
+        if (err != ErrorCode::OK) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            continue;
+        }
+        // Rebuild from a fresh range snapshot even if the watch stays quiet
+        // or continuously delivers events. The next watch resumes after that
+        // snapshot, and a failed snapshot leaves the previous cache in place.
+        const auto reconcile_at = std::chrono::steady_clock::now() +
+                                  kPartitionAssignmentsReconcileInterval;
+        while (running_.load()) {
+            std::unique_lock<std::mutex> lock(partition_watch_state_->mutex);
+            partition_watch_state_->cv.wait_until(lock, reconcile_at, [this] {
+                return partition_watch_state_->dirty || !running_.load();
+            });
+            if (!running_.load() || partition_watch_state_->broken ||
+                std::chrono::steady_clock::now() >= reconcile_at) {
+                break;
+            }
+            partition_watch_state_->dirty = false;
+            lock.unlock();
+            ReconcileRole();
+            NotifyPartitionsChanged();
+            NotifyRebalanceControlChanged();
+        }
+        (void)EtcdViewStore::StopWatchPartitionAssignments(
+            config_.cluster_namespace, kWatchStopTimeoutMs,
+            layout_.fixed_partitions());
     }
 }
 
-void CvmController::RefreshRingSlotsCache() {
+void CvmController::PartitionAssignmentWatchCallback(
+    void* ctx, const char* key, size_t key_size, const char* value,
+    size_t value_size, int event_type, int64_t mod_revision) {
+    auto& self = *static_cast<CvmController*>(ctx);
+    const bool fixed = self.layout_.fixed_partitions();
+    if (event_type == 0 || event_type == 1) {
+        uint32_t partition_id = 0;
+        PartitionAssign assignment;
+        if (mod_revision > 0 &&
+            ParsePartitionAssignmentKey(
+                std::string_view(key, key_size),
+                AssignmentPrefix(self.config_.cluster_namespace, fixed), partition_id,
+                fixed) &&
+            std::string_view(key, key_size) ==
+                AssignmentKey(self.config_.cluster_namespace, partition_id, fixed) &&
+            (event_type == 1 || (EtcdViewStore::DeserializePartitionAssign(
+                                     std::string(value, value_size), assignment,
+                                     fixed) == ErrorCode::OK &&
+                                 assignment.partition_id == partition_id))) {
+            {
+                std::lock_guard<std::mutex> lock(
+                    self.partition_assignments_mutex_);
+                if (!self.partition_layout_loaded_) {
+                    WatchCallback(self.partition_watch_state_.get(), nullptr, 0,
+                                  nullptr, 0, kWatchEventBroken, mod_revision);
+                    return;
+                }
+                if (mod_revision <= self.ring_snapshot_revision_ ||
+                    mod_revision < self.assignment_revision_) {
+                    return;
+                }
+                if (event_type == 1) {
+                    self.partition_assignments_cache_.erase(partition_id);
+                } else {
+                    assignment.mod_revision = mod_revision;
+                    self.partition_assignments_cache_.insert_or_assign(
+                        partition_id, std::move(assignment));
+                    self.partition_assignments_seen_.store(
+                        true, std::memory_order_relaxed);
+                }
+                self.assignment_revision_ = mod_revision;
+                ++self.assignment_generation_;
+            }
+            WatchCallback(self.partition_watch_state_.get(), key, key_size,
+                          value, value_size, event_type, mod_revision);
+            return;
+        }
+    }
+    WatchCallback(self.partition_watch_state_.get(), nullptr, 0, nullptr, 0,
+                  kWatchEventBroken, mod_revision);
+}
+
+bool CvmController::RefreshPartitionAssignmentsCache() {
     // G 与归属记录分两次读，非原子；G 创建后恒不变（§16.8 前提），读到
     // 旧值 G' 也只是短暂用旧段界，下一轮兜底刷新收敛。
     // 模型已启用（曾 seen）但本轮 refresh 失败：数据面正在用旧视图服务，
     // 是幽灵写风险的直接前置信号——节流 WARNING（30s 一条，防 etcd 持续
-    // 抖动时 MembershipLoop 5s 周期刷屏）。
+    // 抖动时 watch 重连反复刷新导致刷屏）。
     const auto warn_stale_if_seen = [this] {
-        if (!ring_slots_model_seen_.load(std::memory_order_relaxed)) {
-            return;  // 旧集群（从未 seen）：Load 失败属预期，不告警
+        if (!partition_assignments_seen_.load(std::memory_order_relaxed)) {
+            return;
         }
         const int64_t now_ms = std::chrono::duration_cast<
             std::chrono::milliseconds>(
@@ -561,168 +675,155 @@ void CvmController::RefreshRingSlotsCache() {
         int64_t expected = last;  // compare_exchange 需可变引用
         if (last_stale_cache_warn_ms_.compare_exchange_strong(
                 expected, now_ms, std::memory_order_relaxed)) {
-            LOG(WARNING) << "CvmController ring_slots cache stale "
+            LOG(WARNING) << "CvmController partition assignments cache stale "
                             "(etcd unreachable), serving with old view: "
                             "master_id="
-                         << config_.master_id
-                         << ", cached_ranks=" << [this] {
+                         << config_.master_id << ", cached_partitions=" << [this] {
                                 std::lock_guard<std::mutex> lock(
-                                    ring_slots_mutex_);
-                                return ring_slots_cache_.size();
+                                    partition_assignments_mutex_);
+                                return partition_assignments_cache_.size();
                             }();
         }
     };
-    RingMeta meta;
+    PartitionLayout meta;
     ViewVersionId version = 0;
     ErrorCode err = EtcdViewStore::LoadClusterMeta(
         config_.cluster_namespace, meta, version);
-    if (err != ErrorCode::OK) {
-        // etcd 瞬时不可用：整体保留旧缓存（G 与归属保持一致），宁可旧
-        // 不可无。否则 G 会落 0 覆盖掉已缓存的正确值。
+    if (err != ErrorCode::OK || meta != layout_) {
+        // Preserve the last known assignments on read failures.
         warn_stale_if_seen();
-        return;
+        return false;
     }
-    if (meta.slot_count != SlotCount()) {
-        LOG(ERROR) << "CvmController ring metadata slot count mismatch: cluster="
-                   << meta.slot_count << ", local=" << SlotCount()
-                   << ", keeping the previous routing view";
+    std::vector<PartitionAssign> assigns;
+    if (EtcdViewStore::LoadAllPartitionAssigns(
+            config_.cluster_namespace, assigns, version,
+            layout_.fixed_partitions()) != ErrorCode::OK) {
         warn_stale_if_seen();
-        return;
-    }
-    uint32_t group_count = meta.slot_group_count;
-    if (group_count == 0) {
-        group_count = 1;  // 防御：G=0 非法，按退化单主处理
-    }
-    if (group_count > SlotCount()) {
-        LOG(ERROR) << "CvmController invalid ring metadata: groups="
-                   << group_count << ", slot_count=" << SlotCount()
-                   << ", keeping the previous routing view";
-        warn_stale_if_seen();
-        return;
-    }
-
-    std::vector<RingSlotAssign> assigns;
-    if (EtcdViewStore::LoadAllRingSlotAssigns(config_.cluster_namespace,
-                                              assigns,
-                                              version) != ErrorCode::OK) {
-        // 新集群尚无 ring_slots 记录属预期（P2 shadow write 未启用时
-        // 恒空），Load 失败也保留旧缓存——宁可旧，不可无。
-        warn_stale_if_seen();
-        return;
+        return false;
     }
     if (!assigns.empty()) {
         // 模型启用标记（只置位不回落）：数据面幽灵写告警的门控依据。
-        ring_slots_model_seen_.store(true, std::memory_order_relaxed);
+        partition_assignments_seen_.store(true, std::memory_order_relaxed);
     }
 
-    std::map<uint32_t, RingSlotAssign> next;
+    std::map<uint32_t, PartitionAssign> next;
     for (auto& a : assigns) {
-        next.emplace(a.rank, std::move(a));
+        next.emplace(a.partition_id, std::move(a));
     }
 
-    std::lock_guard<std::mutex> lock(ring_slots_mutex_);
+    std::lock_guard<std::mutex> lock(partition_assignments_mutex_);
+    if (version < assignment_revision_) {
+        return true;
+    }
     // 归属变更可见性（仅变化时打印，锁内 diff 防并发交错误报）：
     //   模型启用 / 记录消失 → 单行事件日志；
-    //   两者皆非空 → 聚合 rank 级 old→new（晋升 CAS / reshard / 人工改
+    //   两者皆非空 → 聚合 partition 级 old→new（晋升 CAS / reshard / 人工改
     //   写的唯一观测点，G 条一行汇总，不逐 slot、不随 5s 周期刷屏）。
-    if (!next.empty() && ring_slots_cache_.empty()) {
-        LOG(INFO) << "CvmController ring_slots model active: master_id="
-                  << config_.master_id << ", groups=" << group_count
-                  << ", ranks=" << next.size();
-    } else if (next.empty() && !ring_slots_cache_.empty()) {
-        LOG(WARNING) << "CvmController ring_slots records vanished "
+    if (!next.empty() && partition_assignments_cache_.empty()) {
+        LOG(INFO)
+            << "CvmController partition assignments model active: master_id="
+            << config_.master_id << ", groups=" << layout_.assignment_count()
+            << ", partitions=" << next.size();
+    } else if (next.empty() && !partition_assignments_cache_.empty()) {
+        LOG(WARNING) << "CvmController partition assignments records vanished "
                         "(rollback or cleanup): master_id="
-                     << config_.master_id
-                     << ", previous_ranks=" << ring_slots_cache_.size();
+                     << config_.master_id << ", previous_partitions="
+                     << partition_assignments_cache_.size();
     } else {
         std::vector<std::string> changes;
-        for (const auto& [rank, a] : next) {
-            const auto it = ring_slots_cache_.find(rank);
-            if (it == ring_slots_cache_.end()) {
-                changes.push_back(std::to_string(rank) + ":+" +
+        for (const auto& [partition_id, a] : next) {
+            const auto it = partition_assignments_cache_.find(partition_id);
+            if (it == partition_assignments_cache_.end()) {
+                changes.push_back(std::to_string(partition_id) + ":+" +
                                   a.primary_id);
             } else if (it->second.primary_id != a.primary_id) {
-                changes.push_back(std::to_string(rank) + ":" +
+                changes.push_back(std::to_string(partition_id) + ":" +
                                   it->second.primary_id + "->" +
                                   a.primary_id);
             }
         }
-        for (const auto& [rank, a] : ring_slots_cache_) {
-            if (!next.count(rank)) {
-                changes.push_back(std::to_string(rank) + ":" +
+        for (const auto& [partition_id, a] : partition_assignments_cache_) {
+            if (!next.count(partition_id)) {
+                changes.push_back(std::to_string(partition_id) + ":" +
                                   a.primary_id + "->(removed)");
             }
         }
         if (!changes.empty()) {
-            LOG(INFO) << "CvmController ring_slots ownership change: "
-                         "master_id="
-                      << config_.master_id << ", groups=" << group_count
-                      << ", [" << JoinIds(changes) << "]";
+            LOG(INFO)
+                << "CvmController partition assignments ownership change: "
+                   "master_id="
+                << config_.master_id
+                << ", groups=" << layout_.assignment_count() << ", ["
+                << JoinIds(changes) << "]";
         }
     }
-    ring_slot_group_count_ = group_count;
-    ring_slots_cache_ = std::move(next);
-    // 与缓存同一临界区同步 revision（LoadAllRingSlotAssigns 的 range read
-    // header ModRevision），保证 route_epoch 门控数据（cvm_ring_revision_）
-    // 与 assigns 视图一致；Load 失败路径在上方提前 return，旧值随旧缓存一并
-    // 保留（宁可旧，不可无——与 G/ranks 的失败语义对齐）。
-    ring_slots_revision_ = version;
+    partition_layout_loaded_ = true;
+    partition_assignments_cache_ = std::move(next);
+    assignment_revision_ = version;
+    ring_snapshot_revision_ = version;
+    ++assignment_generation_;
+    return true;
 }
 
-int64_t CvmController::GetCachedRingSlotsRevision() {
-    std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-    return ring_slots_revision_;
+int64_t CvmController::GetCachedAssignmentRevision() {
+    std::lock_guard<std::mutex> lock(partition_assignments_mutex_);
+    return assignment_revision_;
 }
 
-bool CvmController::GetCachedRingSlotAssign(uint32_t rank,
-                                            RingSlotAssign& out) {
-    std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-    const auto it = ring_slots_cache_.find(rank);
-    if (it == ring_slots_cache_.end()) {
+uint64_t CvmController::GetCachedAssignmentGeneration() {
+    std::lock_guard<std::mutex> lock(partition_assignments_mutex_);
+    return assignment_generation_;
+}
+
+bool CvmController::GetCachedPartitionAssign(uint32_t partition_id,
+                                             PartitionAssign& out) {
+    std::lock_guard<std::mutex> lock(partition_assignments_mutex_);
+    const auto it = partition_assignments_cache_.find(partition_id);
+    if (it == partition_assignments_cache_.end()) {
         return false;
     }
     out = it->second;
     return true;
 }
 
-uint32_t CvmController::GetCachedSlotGroupCount() {
-    std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-    return ring_slot_group_count_;
+bool CvmController::HasCachedPartitionLayout() {
+    std::lock_guard<std::mutex> lock(partition_assignments_mutex_);
+    return partition_layout_loaded_;
 }
 
-bool CvmController::HasCachedRingSlotAssigns() {
-    std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-    return !ring_slots_cache_.empty();
+bool CvmController::HasCachedPartitionAssigns() {
+    std::lock_guard<std::mutex> lock(partition_assignments_mutex_);
+    return !partition_assignments_cache_.empty();
 }
 
-// ---- RingSlotsView（关系查询实现，语义与原散落谓词逐一对照）----
+// ---- PartitionAssignmentsView（关系查询实现，语义与原散落谓词逐一对照）----
 
-bool RingSlotsView::is_primary(const std::string& id) const {
+bool PartitionAssignmentsView::is_primary(const std::string& id) const {
     for (const auto& a : assigns_) {
         if (a.primary_id == id) return true;
     }
     return false;
 }
 
-bool RingSlotsView::is_migration_target(const std::string& id) const {
+bool PartitionAssignmentsView::is_migration_target(
+    const std::string& id) const {
     // 仅 kMigrating 状态认 migrating_to（与原散落谓词的状态门控一致，
     // 防 kStable 残留值误判——当前 CAS 切 kStable 时强制清空该字段，
     // 门控为防御性保留）。
     for (const auto& a : assigns_) {
-        if (static_cast<SlotState>(a.state) == SlotState::kMigrating &&
-            a.migrating_to_id == id) {
+        if (!a.migrating_to_id.empty() && a.migrating_to_id == id) {
             return true;
         }
     }
     return false;
 }
 
-bool RingSlotsView::is_standby(const std::string& id,
-                               uint32_t* out_rank) const {
+bool PartitionAssignmentsView::is_standby(const std::string& id,
+                                          uint32_t* out_partition_id) const {
     for (const auto& a : assigns_) {
         for (const auto& s : a.standby_ids) {
             if (s == id) {
-                if (out_rank) *out_rank = a.rank;
+                if (out_partition_id) *out_partition_id = a.partition_id;
                 return true;
             }
         }
@@ -730,7 +831,7 @@ bool RingSlotsView::is_standby(const std::string& id,
     return false;
 }
 
-bool RingSlotsView::is_assigned(const std::string& id) const {
+bool PartitionAssignmentsView::is_assigned(const std::string& id) const {
     for (const auto& a : assigns_) {
         if (a.primary_id == id) return true;
         for (const auto& s : a.standby_ids) {
@@ -740,37 +841,31 @@ bool RingSlotsView::is_assigned(const std::string& id) const {
     return is_migration_target(id);  // 含 kMigrating 状态门控
 }
 
-std::string RingSlotsView::paired_primary_of(const std::string& id) const {
-    for (const auto& a : assigns_) {
-        for (const auto& s : a.standby_ids) {
-            if (s == id) return a.primary_id;
-        }
+PartitionAssignmentsView CvmController::BuildPartitionAssignmentsView() {
+    std::lock_guard<std::mutex> lock(partition_assignments_mutex_);
+    std::vector<PartitionAssign> snapshot;
+    snapshot.reserve(partition_assignments_cache_.size());
+    for (const auto& [partition_id, assign] : partition_assignments_cache_) {
+        snapshot.push_back(assign);  // map 按序遍历 = partition 升序
     }
-    return {};
-}
-
-RingSlotsView CvmController::BuildRingSlotsView() {
-    std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-    std::vector<RingSlotAssign> snapshot;
-    snapshot.reserve(ring_slots_cache_.size());
-    for (const auto& [rank, assign] : ring_slots_cache_) {
-        snapshot.push_back(assign);  // map 按序遍历 = rank 升序
-    }
-    // assigns 与 G 同锁拷入快照，消费方不会观测到两者错配。
-    return RingSlotsView(std::move(snapshot), ring_slot_group_count_,
-                         static_cast<uint64_t>(ring_slots_revision_));
+    return PartitionAssignmentsView(std::move(snapshot),
+                                    partition_layout_loaded_);
 }
 
 void CvmController::KeepaliveLoop() {
-    (void)EtcdHelper::WaitKeepAliveReady(lease_id_, kKeepAliveReadyTimeoutMs);
-    ErrorCode rc = EtcdHelper::KeepAlive(lease_id_);
-    if (rc == ErrorCode::ETCD_OPERATION_ERROR) {
-        LOG(WARNING) << "CvmController keepalive error: " << rc;
+    const auto lease = lease_id_.load();
+    while (running_.load() && lease == lease_id_.load()) {
+        const auto sent = SteadyNowMs();
+        if (EtcdHelper::KeepAliveOnce(lease, 800) == ErrorCode::OK &&
+            lease == lease_id_.load()) {
+            last_keepalive_ok_ms_.store(sent);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
 }
 
-bool CvmController::LoadRankedMembers(
-    std::vector<MasterRegistration>& out) {
+bool CvmController::LoadOrderedMembers(std::vector<MasterRegistration>& out,
+                                      ViewVersionId* read_revision) {
     std::vector<MasterRegistration> masters;
     ViewVersionId version = 0;
     ErrorCode err = EtcdViewStore::LoadAllMasters(config_.cluster_namespace,
@@ -784,7 +879,7 @@ bool CvmController::LoadRankedMembers(
     // 收集所有存活 master（含本机）作为候选，按「先到先得」排序：etcd
     // create_revision 升序（谁先注册谁排前），revision 缺失时回退 master_id。
     // create_revision 由 etcd 全局单调分配，不存在本地时钟偏差，节点/客户端
-    // 可字节级一致地推导出相同 primary 序列（见 MasterRegistrationRankLess）。
+    // 可字节级一致地推导出相同 primary 序列（见 MasterRegistrationLess）。
     out.clear();
     out.reserve(masters.size());
     for (const auto& m : masters) {
@@ -793,7 +888,10 @@ bool CvmController::LoadRankedMembers(
         }
     }
 
-    std::sort(out.begin(), out.end(), MasterRegistrationRankLess);
+    std::sort(out.begin(), out.end(), MasterRegistrationLess);
+    if (read_revision) {
+        *read_revision = version;
+    }
     return true;
 }
 
@@ -806,7 +904,7 @@ void CvmController::LogMembershipChange(
             ids.push_back(m.master_id);
         }
     }
-    // LoadRankedMembers 已按 create_revision 排序，ids 继承该顺序。成员集未变则不打
+    // LoadOrderedMembers 已按 create_revision 排序，ids 继承该顺序。成员集未变则不打
     // 日志（watch 可能因等值事件重复唤醒）。
     if (ids == last_member_ids_) {
         return;
@@ -827,76 +925,31 @@ void CvmController::LogMembershipChange(
         }
     }
 
-    const size_t primary_count =
-        std::min<size_t>(ids.size(), config_.submaster_count);
-    std::vector<std::string> primaries(ids.begin(),
-                                       ids.begin() + primary_count);
-
     LOG(INFO) << "CvmController membership change: master_id="
               << config_.master_id << ", joined=" << JoinIds(joined)
-              << ", left=" << JoinIds(left)
-              << ", primaries=" << JoinIds(primaries);
+              << ", left=" << JoinIds(left);
 
     last_member_ids_ = std::move(ids);
 }
 
 MasterRole CvmController::ComputeDesiredRole() {
-    // ring_slots 归属优先（§16.15.2）：本机是某 rank 的 primary_id 即
-    // kPrimary；是某 rank 的配对 standby 即 kStandby。归属是显式状态，
-    // 不随成员集排序位置漂移（环错位根因被切断）。
-    {
-        const RingSlotsView view = BuildRingSlotsView();
-        if (view.active()) {
-            if (view.is_primary(config_.master_id)) {
-                return MasterRole::kPrimary;
-            }
-            // 迁移目标（§16.15.3 原生认领 / §16.8.2 扩容热迁移）：本机是
-            // 某 rank 的 migrating_to 目标 → 判 kPrimary，使 supervisor
-            // 进入 serve 阶段拉起 inter-master RPC / reshard driver，驱动
-            // 状态机收敛（intent 持久化，断点续传）。此时 primary_id 尚未
-            // 指向本机，slot 心跳不发布该段，不会提前对外服务；owner CAS
-            // 由 driver 完成后才真正接管。
-            if (view.is_migration_target(config_.master_id)) {
-                return MasterRole::kPrimary;
-            }
-            if (view.is_standby(config_.master_id)) {
-                return MasterRole::kStandby;
-            }
-            // ring_slots 有记录但本机不在任何归属中：两种情形统一判 standby——
-            // ① 新成员尚未初始分配（§16.15.3，分配前不应持有 primary 角色）；
-            // ② 曾是 primary 的本机已失秩（晋升 CAS 被别的 standby 抢走 /
-            // split-brain 恢复），须降级（§16.15.8 幽灵写防护）。
-            return MasterRole::kStandby;
-        }
-        // 缓存空（新集群 shadow write 未启用）：回退现行排序位置推导。
-    }
-
-    std::vector<MasterRegistration> members;
-    if (!LoadRankedMembers(members)) {
-        return current_role_.load();
-    }
-
-    for (size_t i = 0; i < members.size(); ++i) {
-        if (members[i].master_id == config_.master_id) {
-            return i < config_.submaster_count ? MasterRole::kPrimary
-                                               : MasterRole::kStandby;
-        }
-    }
-
-    // 本机不在成员集（未注册/异常）：保守保持当前角色。
-    return current_role_.load();
+    const auto view = BuildPartitionAssignmentsView();
+    return view.is_primary(config_.master_id) ||
+                   view.is_migration_target(config_.master_id)
+               ? MasterRole::kPrimary
+               : MasterRole::kStandby;
 }
 
 // Admin Metrics 拉取式低频只读视图：计数口径与 JoinAsStandby 一致
 //（standby_ids 中任一成员存活即视为已配对）。uncovered 只度量
 // 「primary 存活但零存活 standby」的稳态缺口；primary 死亡与迁移中
-// 的 rank 属瞬态，单列不计入。
+// 的 partition 属瞬态，单列不计入。
 std::string CvmController::GetStandbyCoverageSummary() {
     std::vector<MasterRegistration> members;
-    if (!LoadRankedMembers(members) || members.empty()) {
+    if (!LoadOrderedMembers(members) || members.empty()) {
         return "unavailable";
     }
-    const RingSlotsView view = BuildRingSlotsView();
+    const PartitionAssignmentsView view = BuildPartitionAssignmentsView();
     if (!view.active()) {
         return "inactive";
     }
@@ -907,7 +960,8 @@ std::string CvmController::GetStandbyCoverageSummary() {
             ++primary_dead;
             continue;
         }
-        if (static_cast<SlotState>(a.state) == SlotState::kMigrating) {
+        if (static_cast<PartitionState>(a.state) ==
+            PartitionState::kMigrating) {
             ++migrating;
             continue;
         }
@@ -922,7 +976,7 @@ std::string CvmController::GetStandbyCoverageSummary() {
             ++covered;
         }
     }
-    return "ranks=" + std::to_string(total) + ", covered=" +
+    return "partitions=" + std::to_string(total) + ", covered=" +
            std::to_string(covered) + ", uncovered=" +
            std::to_string(total - covered - primary_dead - migrating) +
            ", primary_dead=" + std::to_string(primary_dead) +
@@ -931,7 +985,7 @@ std::string CvmController::GetStandbyCoverageSummary() {
 
 std::string CvmController::GetPrimaryAddress() {
     std::vector<MasterRegistration> members;
-    if (!LoadRankedMembers(members) || members.empty()) {
+    if (!LoadOrderedMembers(members) || members.empty()) {
         return "";
     }
     // 排名第一的成员是集群中最早的 primary。若本机就是它，则无需（也不能）
@@ -942,1129 +996,664 @@ std::string CvmController::GetPrimaryAddress() {
     return members.front().address;
 }
 
-std::vector<MasterRegistration> CvmController::GetBindingSources() {
-    // ring_slots 配对优先（§16.15.1）：本机是某 rank 的配对 standby 时，
-    // 回放源即该 rank 的 primary（1:1 配对，晋升即继承）。全量回放仅
-    // 在旧模型下才需要。
-    std::vector<MasterRegistration> members;
-    if (!LoadRankedMembers(members) || members.empty()) {
-        return {};
+ErrorCode CvmController::ReportPartitionReady(uint32_t partition_id, uint64_t epoch,
+                                              bool history_lost) {
+    if (IsSelfFenced()) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
-
-    const RingSlotsView view = BuildRingSlotsView();
-    if (view.active() && !view.is_primary(config_.master_id)) {
-        const std::string paired_primary_id =
-            view.paired_primary_of(config_.master_id);
-        if (!paired_primary_id.empty() &&
-            paired_primary_id != config_.master_id) {
-            for (const auto& m : members) {
-                if (m.master_id == paired_primary_id) {
-                    LOG(INFO) << "CvmController standby pairing (ring_slots): "
-                                 "master_id="
-                              << config_.master_id << ", paired_primary="
-                              << paired_primary_id;
-                    return {m};
-                }
-            }
-            // 配对 primary 已死（尚未晋升）：暂无回放源，等 ReconcileRole 晋升。
-            return {};
-        }
+    PartitionAssign assign;
+    if (!GetCachedPartitionAssign(partition_id, assign) ||
+        assign.mod_revision <= 0 ||
+        assign.epoch != epoch ||
+        assign.state != static_cast<int32_t>(PartitionState::kMigrating) ||
+        (assign.migrating_to_id.empty()
+             ? assign.primary_id
+             : assign.migrating_to_id) != config_.master_id) {
+        return ErrorCode::STALE_ROUTE;
     }
-    // 缓存空 / 本机不在配对中：回退现行均分区间 + 环推导。
-
-    const size_t primary_count =
-        std::min<size_t>(members.size(), config_.submaster_count);
-
-    // 本机在「先到先得」（create_revision 稳定排序）列表中的位置。
-    size_t my_index = members.size();
-    for (size_t i = 0; i < members.size(); ++i) {
-        if (members[i].master_id == config_.master_id) {
-            my_index = i;
-            break;
-        }
+    const auto key = PartitionReadyKey(config_.cluster_namespace, partition_id,
+                                       layout_.fixed_partitions());
+    const auto registration = registration_revision_.load();
+    const auto value = PartitionReadyValue(
+        config_.master_id, assign.mod_revision, registration, history_lost);
+    const auto lease = lease_id_.load();
+    std::lock_guard<std::mutex> lock(partition_ready_mutex_);
+    const auto prior = reported_partition_ready_.find(partition_id);
+    if (prior != reported_partition_ready_.end() && prior->second == value) {
+        return ErrorCode::OK;
     }
-    // 未注册 / 本机已是 primary：不作为 standby 回放。
-    if (my_index == members.size() || my_index < primary_count) {
-        return {};
-    }
-
-    const size_t standby_count = members.size() - primary_count;
-    if (standby_count == 0) {
-        return {};
-    }
-    const size_t standby_rank = my_index - primary_count;
-
-    // 本 standby 负责的 slot 区间 [start, end)，与其它 standby 均分。
-    const uint16_t start = static_cast<uint16_t>(standby_rank * SlotCount() /
-                                                 standby_count);
-    const uint16_t end = static_cast<uint16_t>((standby_rank + 1) * SlotCount() /
-                                               standby_count);
-
-    // 本地一致性哈希环：primary_ids = 排序去重后的前 submaster_count 个成员，
-    // 与服务端/客户端完全一致（slot_hash.h）。
-    std::vector<std::string> primary_ids;
-    primary_ids.reserve(primary_count);
-    for (size_t i = 0; i < primary_count; ++i) {
-        primary_ids.push_back(members[i].master_id);
-    }
-
-    // 求出负责区间内每个 slot 的 primary owner（确定性推导）。
-    std::set<std::string> owner_ids;
-    for (uint16_t slot = start; slot < end; ++slot) {
-        const std::string owner = ResolveSlotOwnerOnRing(primary_ids, slot);
-        if (!owner.empty() && owner != config_.master_id) {
-            owner_ids.insert(owner);
-        }
-    }
-
-    // 映射 owner master_id -> MasterRegistration（含 address）。
-    std::vector<MasterRegistration> sources;
-    sources.reserve(owner_ids.size());
-    for (const auto& m : members) {
-        if (owner_ids.count(m.master_id)) {
-            sources.push_back(m);
-        }
-    }
-    if (!sources.empty()) {
-        LOG(INFO) << "CvmController standby binding done: master_id="
-                  << config_.master_id << ", slot_range=[" << start << ","
-                  << end << "), source_count=" << sources.size();
-    }
-    return sources;
-}
-
-std::vector<MasterRegistration> CvmController::GetRingStandbySources() {
-    // 环互备职责源（互备 1.3.1）：遍历 ring 视图，凡 standby_ids 含本机
-    // master_id 的 rank，取该 rank 的 primary 作为回放源（OpLog 流命名空间
-    // = primary master_id，MasterSource 由 supervisor 层转换）。角色不过滤
-    //（双角色语义：本机 serving 自己 rank 的同时跟随他 rank 流）。
-    // 防自配对防御性排除（CAS 端 JoinAsStandbyRing 已有防御，此处兜底）。
-    // members 即存活全集（lease 驱动）：primary 已死的 rank 自然缺席——
-    // 其流不再推进，跟随无意义，晋升窗口由互备 1.4 处理。
-    // 供低频拉取（2-5s）：LoadRankedMembers + BuildRingSlotsView 均为
-    // live etcd 读，勿在请求热路径调用。
-    std::vector<MasterRegistration> members;
-    if (!LoadRankedMembers(members) || members.empty()) {
-        return {};
-    }
-    const RingSlotsView view = BuildRingSlotsView();
-    if (!view.active()) {
-        return {};  // 环模型未启用 / 记录为空：无职责
-    }
-    std::vector<MasterRegistration> sources;
-    // OpLog 流按 primary master_id 命名（非按 rank）：caretaker 多 rank
-    // 共享同一 primary 时去重——同一流跟随一次即覆盖其全部 rank，
-    // 晋升物化由 P4 owned-slot 过滤按 rank 裁剪。
-    std::set<std::string> seen_primaries;
-    for (const auto& a : view.assigns()) {
-        bool mine = false;
-        for (const auto& sid : a.standby_ids) {
-            if (sid == config_.master_id) {
-                mine = true;
-                break;
-            }
-        }
-        if (!mine || a.primary_id.empty() ||
-            a.primary_id == config_.master_id) {
-            continue;  // 非本机职责 / 空 primary / 防自配对
-        }
-        if (!seen_primaries.insert(a.primary_id).second) {
-            continue;  // 同一 primary 的流已入源：去重
-        }
-        for (const auto& m : members) {
-            if (m.master_id == a.primary_id) {
-                sources.push_back(m);  // 仅存活 primary 入源
-                break;
-            }
-        }
-    }
-    return sources;
-}
-
-std::vector<CvmController::StagedRingAdoption>
-CvmController::FindStagedRingAdoptions() {
-    // 互备 1.4 ②：枚举 ring-adopt staging rank（staging 签名 = primary=
-    // 本机 且 kMigrating 且 migrating_to 为空——reshard 阶段 1 的
-    // migrating_to=目标、迁出 barrier 的 primary=源，均不落入此签名）。
-    // 供 supervisor RingStandbyRuntime 低频拉取（5s，与 GetRingStandby
-    // Sources 同轮询），staging 集稳态为空，零开销。视图为锁内快照，
-    // dead primary 记录单独加锁拷贝（写入方 ReconcileRole 线程）。
-    std::vector<StagedRingAdoption> out;
-    const RingSlotsView view = BuildRingSlotsView();
-    if (!view.active()) {
-        return out;  // 环模型未启用：无 staging 可能
-    }
-    std::map<uint32_t, std::string> staged;
-    {
-        std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-        staged = staged_adoption_source_;
-    }
-    for (const auto& a : view.assigns()) {
-        if (a.primary_id != config_.master_id ||
-            static_cast<SlotState>(a.state) != SlotState::kMigrating ||
-            !a.migrating_to_id.empty()) {
-            continue;
-        }
-        StagedRingAdoption item;
-        item.rank = a.rank;
-        item.epoch = a.epoch;
-        const auto it = staged.find(a.rank);
-        if (it != staged.end()) {
-            item.dead_primary_id = it->second;
-        }
-        out.push_back(std::move(item));
-    }
-    return out;
-}
-
-ErrorCode CvmController::FinalizeRingAdoption(
-    uint32_t rank, uint64_t expected_epoch,
-    const std::string& dead_primary_id) {
-    // 互备 1.4 ③：物化完成后 kMigrating→kStable 收尾。epoch CAS 单赢家：
-    // 检测后 epoch 已被并发推进时返回 STALE_ROUTE（他方收尾 / 管理员
-    // reshard / 领养者失秩让位），调用方静默接受——下轮检测按新视图重判。
-    // standby 列表保留（nullptr）：P3 不做补位（§16.15.3），原列表在
-    // staging CAS 时已去掉本机。dead_primary_id 仅入日志语境（old_owner）。
-    RingSlotAssign out;
-    const ErrorCode err = EtcdViewStore::AdoptRankViaCAS(
-        config_.cluster_namespace, rank, expected_epoch, config_.master_id,
-        SlotState::kStable, "", out, nullptr, "ring-adopt-complete",
-        dead_primary_id);
+    const auto err = EtcdHelper::PutWithLease(
+        key.data(), key.size(), value.data(), value.size(), lease);
     if (err == ErrorCode::OK) {
-        std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-        staged_adoption_source_.erase(rank);
+        LOG(INFO) << "event=partition_ready_report partition_id=" << partition_id
+                  << " status=" << (history_lost ? "history_lost" : "ready")
+                  << " namespace=" << config_.cluster_namespace
+                  << " master=" << config_.master_id << " epoch=" << epoch
+                  << " assignment_rev=" << assign.mod_revision
+                  << " registration_rev=" << registration;
+        reported_partition_ready_.insert_or_assign(partition_id, value);
+        leader_inputs_generation_.fetch_add(1);
+        NotifyRebalanceControlChanged();
     }
     return err;
 }
 
 bool CvmController::StandbyMutualPairingEnabled() {
-    // 公有静态门面：转发匿名命名空间进程级缓存实现。调用方——
-    // TryAssignRankForSelf 已归属门控（互备 1.1）与 supervisor
-    // RingStandbyRuntime::Start（互备 1.3.2）——两侧始终同值。
     return MutualPairingToggleEnabled();
 }
 
-bool CvmController::TryPromoteDeadPrimaryRanks(
+CvmWriteFence CvmController::WriteFence() const {
+    std::lock_guard<std::mutex> lock(leader_mutex_);
+    if (!is_leader_.load() || leader_id_ != config_.master_id ||
+        leader_create_revision_ != registration_revision_.load()) {
+        return {};
+    }
+    return {leader_id_, leader_create_revision_, layout_.fixed_partitions()};
+}
+
+bool CvmController::ReconcileAssignments(
     const std::vector<MasterRegistration>& members) {
-    // 快照视图。缓存空 = ring_slots 模型未启用。
-    const RingSlotsView view = BuildRingSlotsView();
-    if (!view.active()) {
+    const auto fence = WriteFence();
+    if (fence.term <= 0 || members.empty()) {
         return false;
     }
-
+    const auto& ns = config_.cluster_namespace;
     const auto now = std::chrono::steady_clock::now();
-
-    // 晋升路径可观测性统计（出口 LogStepOutcome 汇总，VLOG(1) 逐候选）。
-    int alive_primary = 0, dead_no_standby = 0, yield_higher = 0,
-        timeout_bypass = 0;
-    for (const auto& a : view.assigns()) {
-        if (a.primary_id.empty() || a.primary_id == config_.master_id) {
-            continue;
+    auto view = BuildPartitionAssignmentsView();
+    const auto assignment_count = layout_.assignment_count();
+    if (!view.layout_loaded()) {
+        std::vector<std::pair<std::string, EtcdRevisionId>> identities;
+        for (const auto& m : members) {
+            identities.emplace_back(m.master_id, m.create_revision);
         }
-        // 时间戳维护（ring_slots_mutex_ 下，与缓存同一临界区语义）：
-        // primary 存活 → 清除；死亡 → 记录首次观测时刻。
-        // dead_for_secs：锁内算好带出，避免锁外访问 map。
-        bool dead_long_enough = false;
-        long dead_for_secs = 0;
-        bool first_observed = false;
-        {
-            std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-            if (IsMemberAlive(members, a.primary_id)) {
-                ++alive_primary;  // 锁内仅计数（VLOG/日志出口在锁外统一）
-                dead_primary_since_.erase(a.rank);
-                continue;  // primary 存活，无晋升诉求
-            }
-            auto it = dead_primary_since_.find(a.rank);
-            if (it == dead_primary_since_.end()) {
-                it = dead_primary_since_
-                         .emplace(a.rank, now)
-                         .first;
-                first_observed = true;
-            }
-            dead_for_secs =
-                std::chrono::duration_cast<std::chrono::seconds>(now -
-                                                                 it->second)
-                    .count();
-            dead_long_enough = now - it->second >= kDeadPrimaryTakeoverTimeout;
+        if (identities != bootstrap_members_) {
+            bootstrap_members_ = std::move(identities);
+            bootstrap_members_since_ = now;
         }
-
-        // §16.18.1：standby_ids 按晋升优先级升序，取第一个存活者。
-        const std::string* candidate = nullptr;
-        for (const auto& sid : a.standby_ids) {
-            if (IsMemberAlive(members, sid)) {
-                candidate = &sid;
-                break;
-            }
-        }
-        if (candidate == nullptr) {
-            // 无存活 standby：本机非该 rank 配对成员，不越权接管——未配对
-            // 节点没有该 rank 的回放数据，CAS 接管 = 空元数据数据丢失
-            // （正是 §16 要修的缺陷）。该 rank 由同周期后续的补位/兼管自愈
-            // 路径处理（TryAssignRankForSelf ① 待命者优先 / 兼管者兜底，
-            // §16.18.3 / §16.8.3）。首次观测告警一次，不随周期刷屏。
-            ++dead_no_standby;
-            VLOG(1) << "promote skip rank=" << a.rank
-                    << ": no alive standby (awaiting designated takeover)";
-            if (first_observed) {
-                LOG(WARNING) << "CvmController rank has dead primary and "
-                                "no alive standby: master_id="
-                             << config_.master_id << ", rank=" << a.rank
-                             << ", dead_primary=" << a.primary_id
-                             << " (awaiting designated takeover)";
-            }
-            continue;
-        }
-        if (*candidate != config_.master_id) {
-            if (!dead_long_enough) {
-                ++yield_higher;
-                VLOG(1) << "promote skip rank=" << a.rank
-                        << ": higher-priority standby " << *candidate
-                        << " alive (not yet timed out)";
-                continue;  // 高优先 standby 存活且未超时：让它先抢
-            }
-            ++timeout_bypass;
-            // 超时兜底（liveness backstop）：高优先 standby 活着但晋升
-            // 逻辑卡死（keepalive 存活、ReconcileRole 挂起），越过优先级
-            // 直接接管。epoch CAS 保证单赢家，被越者失秩自降级。
-            LOG(WARNING) << "CvmController takeover past standby priority "
-                            "(timeout): master_id="
-                         << config_.master_id << ", rank=" << a.rank
-                         << ", dead_primary=" << a.primary_id
-                         << ", dead_for=" << dead_for_secs << "s";
-        }
-        // 本机即该 rank 最高优先存活 standby：正常晋升路径。
-
-        // 晋升后的 standby 列表：原序去掉本机（P3 不做补位，§16.15.3）。
-        std::vector<std::string> new_standbys;
-        new_standbys.reserve(a.standby_ids.size());
-        for (const auto& sid : a.standby_ids) {
-            if (sid != config_.master_id) {
-                new_standbys.push_back(sid);
-            }
-        }
-
-        // 互备 1.4 staging 门控：环互备开关下「已归属 serving 成员」
-        //（本机是某存活 rank 的 primary）领养额外 rank——角色不变
-        //（kPrimary→kPrimary），supervisor 升级序列不触发，直接
-        // kStable 发布即空元数据 serve。改走 staging-first：CAS
-        // kMigrating（migrating_to 留空 = ring-adopt 标记）——写屏障立即
-        // 生效且 ImportSlotMetadata 暂缓就绪，物化（OpLog 流重放，复用
-        // 冷接管通道）与 kStable 收尾由 supervisor RingStandbyRuntime
-        // 编排（FindStagedRingAdoptions / FinalizeRingAdoption）。
-        // 纯 standby 领养者（is_primary=false）走原 kStable 直抢——角色
-        // 翻转 kStandby→kPrimary 由 supervisor 升级序列在 serve 前物化。
-        // 开关 OFF 时保持原语义（1.4 未全量部署前行为不变）。
-        const bool serving_adopter =
-            StandbyMutualPairingEnabled() &&
-            view.is_primary(config_.master_id);
-
-        // CAS 抢 owner（§16.15.4：晋升先于 serving）。非 staging 路径
-        // state 强制 kStable：源在 kMigrating 中挂掉的 reshard 即中止
-        //（迁移窗口数据由已安装部分保留，缺口走冷启动重建），残留 intent
-        // 由 AdoptRankViaCAS 幂等删除（§16.16.7），需要迁移由管理员重新
-        // 发起。staging 路径同取 clear_intent=true（接管语义）。
-        RingSlotAssign out;
-        const ErrorCode err = EtcdViewStore::AdoptRankViaCAS(
-            config_.cluster_namespace, a.rank, a.epoch, config_.master_id,
-            serving_adopter ? SlotState::kMigrating : SlotState::kStable,
-            "", out, &new_standbys,
-            serving_adopter ? "ring-adopt" : "promoted", a.primary_id);
-        if (err == ErrorCode::OK) {
-            if (serving_adopter) {
-                // 记录被领养 rank 的死 primary（物化重放的流命名空间），
-                // 供 RingStandbyRuntime 检测消费；FinalizeRingAdoption
-                // 清除。与 dead_primary_since_ 同锁同线程家族。
-                std::lock_guard<std::mutex> lock(ring_slots_mutex_);
-                staged_adoption_source_[a.rank] = a.primary_id;
-            }
-            LogStepOutcome(kPhasePromote, kStepDone,
-                           "rank=" + std::to_string(a.rank) +
-                               (serving_adopter ? " ring-adopt staged (dead primary "
-                                                : " promoted (dead primary ") +
-                               a.primary_id +
-                               (serving_adopter
-                                    ? ")"
-                                    : ", timeout_bypass=" +
-                                          std::to_string(timeout_bypass) +
-                                          ")"));
-            return true;
-        }
-        if (err == ErrorCode::STALE_ROUTE) {
-            LogStepOutcome(kPhasePromote, kStepNoCandidate,
-                           "rank=" + std::to_string(a.rank) +
-                               " lost CAS race (another standby promoted)");
-            return true;  // 别的 standby 已抢到：正常竞争，本机保持 standby
-        }
-        LogStepOutcome(kPhasePromote, kStepAbort,
-                       "rank=" + std::to_string(a.rank) +
-                           " promotion CAS failed (see ownership log)");
-        return false;
-    }
-    LogStepOutcome(kPhasePromote, kStepNoCandidate,
-                   "scanned=" + std::to_string(view.assigns().size()) +
-                       ", alive_primary=" + std::to_string(alive_primary) +
-                       ", dead_no_standby=" +
-                       std::to_string(dead_no_standby) +
-                       ", yield_higher=" + std::to_string(yield_higher) +
-                       ", timeout_bypass=" +
-                       std::to_string(timeout_bypass));
-    return false;
-}
-
-bool CvmController::TryBootstrapRingSlots() {
-    // 新集群冷启动 bootstrap（§16.15.3 关键段）：本机是唯一存活成员 →
-    // 创建全 G 个 rank——rank0 原生持有，rank1..G-1 由本机兼管
-    // （primary_id 相同，§16.8.1 隐含判定），保证全部 slot 自始有
-    // owner。G = submaster_count（部署常量，§16.8 前提）随 cluster_meta
-    // 一并定型，此后恒不变（冷操作才能改）。
-    const uint32_t group_count =
-        config_.submaster_count > 0 ? config_.submaster_count : 1;
-
-    RingMeta meta;
-    meta.submaster_count = config_.submaster_count;
-    meta.slot_group_count = group_count;
-    meta.slot_count = SlotCount();
-    const ErrorCode meta_err = EtcdViewStore::SaveClusterMeta(
-        config_.cluster_namespace, meta);
-    if (meta_err != ErrorCode::OK) {
-        LOG(WARNING) << "CvmController bootstrap SaveClusterMeta failed: "
-                        "err="
-                     << meta_err;
-        return false;
-    }
-
-    for (uint32_t rank = 0; rank < group_count; ++rank) {
-        RingSlotAssign assign;
-        assign.rank = rank;
-        assign.primary_id = config_.master_id;
-        assign.state = static_cast<int32_t>(SlotState::kStable);
-        assign.epoch = 1;  // CreateRingSlotAssign 守卫：epoch=0 视为未设置
-        const ErrorCode err = EtcdViewStore::CreateRingSlotAssign(
-            config_.cluster_namespace, assign);
-        if (err == ErrorCode::OK) {
-            continue;
-        }
-        if (err == ErrorCode::ETCD_TRANSACTION_FAIL) {
-            // 并发 bootstrap（他机同时判定自己唯一存活）：kKeyNotExists
-            // 保证单赢家。rank0 被他人创建 → 本机退出 bootstrap，按普通
-            // 补位路径走；rank>0 失败 → 他人已持有，跳过即可。
-            if (rank == 0) {
-                LOG(WARNING) << "CvmController bootstrap lost rank0 race, "
-                                "falling back to assignment path";
-                return false;
-            }
-            continue;
-        }
-        LOG(WARNING) << "CvmController bootstrap create rank=" << rank
-                     << " failed: err=" << err;
-        return true;  // 部分成功也需刷新缓存；缺口由缺 rank 补建路径修复
-    }
-    LOG(INFO) << "CvmController bootstrap ring_slots: master_id="
-              << config_.master_id << ", groups=" << group_count
-              << " (rank0 native, rank1..G-1 caretaker-held)";
-    return true;
-}
-
-void CvmController::LogStepOutcome(int phase, int outcome,
-                                   const std::string& detail) {
-    // 验证辅助（§16.23）：阶段结果变更才打 INFO（含跳过统计），稳态
-    // 静默防刷屏——补位阶段每 ReconcileRole 周期（5s + watch 事件）都
-    // 会被调用，无条件出口打印 = 每节点每 5s ~10 行噪音。
-    static const char* kPhaseNames[] = {"repair-missing-ranks",
-                                        "claim-dead-primary", "claim-caretaker",
-                                        "join-standby", "promote-dead-primary",
-                                        "designated-takeover",
-                                        "join-standby-ring"};
-    static const char* kOutcomeNames[] = {"no-candidate", "done", "abort"};
-    const int last =
-        last_phase_outcome_[phase].load(std::memory_order_relaxed);
-    if (last == outcome) {
-        return;
-    }
-    last_phase_outcome_[phase].store(outcome, std::memory_order_relaxed);
-    LOG(INFO) << "CvmController assignment phase [" << kPhaseNames[phase]
-             << "] " << (last < 0 ? "first-observed" : "changed")
-             << ": outcome=" << kOutcomeNames[outcome]
-             << ", master_id=" << config_.master_id << ", " << detail;
-}
-
-bool CvmController::TryAssignRankForSelf(
-    const std::vector<MasterRegistration>& members) {
-    // 快照视图（含 G，单锁一致）。缓存空 = ring_slots 模型未启用。
-    const RingSlotsView view = BuildRingSlotsView();
-    const uint32_t group_count = view.group_count();
-
-    if (!view.active()) {
-        const bool sole_member =
-            members.size() == 1 &&
-            members.front().master_id == config_.master_id;
-        if (sole_member) {
-            return TryBootstrapRingSlots();
-        }
-        // 多成员在场（旧集群灰度门控 or 全新集群同时启动竞态）。两者
-        // 无法可靠区分（无记录 = §16.17.6 灰度语义），统一处理：
-        // 首次观测随机退避 10-30s 再重判——竞态中的另一节点若启动失败
-        // 退出 / lease 过期，幸存者退避期满重判即成唯一成员，正常
-        // bootstrap；稳定多成员（真旧集群）退避期满后维持门控不启用，
-        // 仅首次 WARNING 提示（新集群部署应先起单节点）。
-        if (!bootstrap_defer_armed_.exchange(true,
-                                             std::memory_order_relaxed)) {
-            std::random_device rd;
-            const int defer_sec =
-                10 + rd() % 21;  // 均匀随机 [10, 30]s
-            const int64_t now_ms = std::chrono::duration_cast<
-                std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-            bootstrap_defer_until_ms_.store(now_ms + defer_sec * 1000,
-                                            std::memory_order_relaxed);
-            LOG(INFO) << "CvmController multi-master with no ring_slots "
-                         "records, deferring bootstrap decision by "
-                      << defer_sec
-                      << "s (startup race backoff): master_id="
-                      << config_.master_id
-                      << ", alive_members=" << members.size();
+        if (now - bootstrap_members_since_ < config_.bootstrap_quiet_period) {
             return false;
         }
-        const int64_t now_ms = std::chrono::duration_cast<
-            std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-        if (now_ms < bootstrap_defer_until_ms_.load(
-                        std::memory_order_relaxed)) {
-            return false;  // 退避窗口内：暂不判定（给竞态留收敛时间）
+        if (EtcdViewStore::SaveClusterMeta(ns, layout_, fence) !=
+                ErrorCode::OK ||
+            !RefreshPartitionAssignmentsCache()) {
+            return false;
         }
-        // 退避期满仍多成员：维持灰度门控（旧集群安全），仅首次提示。
-        if (!multi_member_no_record_warned_.exchange(
-                true, std::memory_order_relaxed)) {
-            LOG(WARNING)
-                << "CvmController ring_slots model not enabled: "
-                   "multiple masters alive and no ownership records. "
-                   "If this is a NEW cluster, bootstrap was skipped "
-                   "because masters started concurrently -- restart the "
-                   "first node alone (or all but one) to let it "
-                   "bootstrap, then scale out. If this is an existing "
-                   "cluster upgraded in place, this legacy-ring "
-                   "fallback is expected and safe: master_id="
-                << config_.master_id << ", alive_members="
-                << members.size();
-        }
-        return false;
+        view = BuildPartitionAssignmentsView();
     }
-
-    // 阶段 0：缺 rank 记录防御性补建（bootstrap 中途失败 / 人工误删）。
-    bool changed = false;
-    if (group_count > 0 && view.assigns().size() < group_count) {
-        changed = RepairMissingRankRecords(view, group_count);
+    if (members.size() > assignment_count &&
+        members.size() != last_over_capacity_members_) {
+        LOG(WARNING) << members.size() << " submasters for " << assignment_count
+                     << " fixed partitions";
     }
+    last_over_capacity_members_ = members.size();
 
-    if (view.is_assigned(config_.master_id)) {
-        // 已有归属（含迁移目标）：不参与 ①/② 接管（接管面收缩到未归属
-        // 待命池 + standby 晋升，防一成员故障引发全员接管风暴）。环互备
-        // 配对（互备 1.1）挂在 MC_STANDBY_MUTUAL_PAIRING 开关后面：
-        // 回放运行时（1.3）未部署前必须保持 OFF——空 standby_ids 记录
-        // 会被 TryPromote 优先晋升而导出空元数据（正确性闸门）。
-        if (!StandbyMutualPairingEnabled()) {
-            return changed;
-        }
-        // 指派候选者由确定性环拓扑推导（全集群对同一 rank 唯一写者），
-        // 无 CAS 竞争，故无需「最早的未归属成员」轮次门控。
-        const int step = JoinAsStandbyRing(view, members, group_count);
-        return step == kStepDone ? true : changed;
+    const auto& assignments = view.assigns();
+    HAMetricManager::instance().update_submaster_runtime([&](auto& metrics) {
+        metrics.assignments = assignments.size();
+        metrics.expected_assignments = assignment_count;
+    });
+    if (assignments.size() != assignment_count &&
+        now >= next_assignment_warning_) {
+        LOG(WARNING) << "Partition assignment view incomplete, loaded="
+                     << assignments.size() << ", expected=" << assignment_count;
+        next_assignment_warning_ = now + std::chrono::seconds(30);
     }
-
-    // 「排序最早的未归属存活成员」门控（§16.18.2）：按 rank 升序逐个补，
-    // 避免多成员并发 CAS 冲突；轮空者下一周期重判（幂等）。门控开合的
-    // 变更触发日志（验证辅助）：grant/lost 各打一次，稳态静默。
-    bool my_turn = false;
+    std::map<std::string, EtcdRevisionId> live;
+    std::map<std::string, std::string> addresses;
+    std::map<std::string, size_t> owner_load;
     for (const auto& m : members) {
-        if (!view.is_assigned(m.master_id)) {
-            my_turn = (m.master_id == config_.master_id);
-            break;
+        live[m.master_id] = m.create_revision;
+        addresses[m.master_id] =
+            m.host_id.empty() ? HostOfAddress(m.address) : m.host_id;
+        owner_load[m.master_id] = 0;
+    }
+    std::set<uint32_t> existing;
+    for (const auto& a : assignments) {
+        existing.insert(a.partition_id);
+        if (live.count(a.primary_id)) {
+            ++owner_load[a.primary_id];
         }
     }
-    const bool prev_turn =
-        last_my_turn_.exchange(my_turn, std::memory_order_relaxed);
-    if (my_turn != prev_turn) {
-        LOG(INFO) << "CvmController assignment gate: "
-                  << (my_turn
-                          ? "turn granted (earliest unassigned alive member)"
-                          : "turn lost")
-                  << ", master_id=" << config_.master_id;
+    std::map<std::pair<std::string, std::string>, size_t> host_pair_load;
+    std::map<std::string, size_t> standby_host_load;
+    std::map<std::string, size_t> standby_node_load;
+    std::map<std::string, std::string> zones;
+    const auto count_standby = [&](const std::string& owner,
+                                   const std::string& standby) {
+        ++host_pair_load[{addresses.at(owner), addresses.at(standby)}];
+        ++standby_host_load[addresses.at(standby)];
+        ++standby_node_load[standby];
+    };
+    for (const auto& member : members) {
+        zones.emplace(member.master_id, member.availability_zone);
     }
-    if (!my_turn) {
-        return changed;
-    }
-
-    // 阶段 ①→②→③（§16.18.2 优先级）：每个阶段独立三态；kStepAbort /
-    // kStepDone 都终止本周期（单周期单次动作），kStepNoCandidate 落到
-    // 下一阶段。全满配时进入待命池（不配对、不回放）。
-    const int step1 = ClaimDeadPrimaryRank(view, members);
-    if (step1 != kStepNoCandidate) {
-        return step1 == kStepDone ? true : changed;
-    }
-    const int step2 = ClaimCaretakerRank(view, members);
-    if (step2 != kStepNoCandidate) {
-        return step2 == kStepDone ? true : changed;
-    }
-    const int step3 = JoinAsStandby(view, members);
-    if (step3 != kStepNoCandidate) {
-        return step3 == kStepDone ? true : changed;
-    }
-    return changed;  // 全满配：待命池（不配对、不回放）
-}
-
-bool CvmController::RepairMissingRankRecords(const RingSlotsView& view,
-                                            uint32_t group_count) {
-    // 缺失 rank 由确定性兼管者（前一存在 rank 的 primary；无下界则最小
-    // 存在 rank 的 primary）补建，kKeyNotExists 创建天然幂等。仅兼管者
-    // 本机执行。返回 true = 有补建（快照不含新 key，调用方需刷新）。
-    bool changed = false;
-    int missing = 0, repaired = 0;
-    std::map<uint32_t, RingSlotAssign> by_rank;
-    for (const auto& a : view.assigns()) {
-        by_rank.emplace(a.rank, a);
-    }
-    for (uint32_t r = 0; r < group_count; ++r) {
-        if (by_rank.count(r)) {
+    for (const auto& assignment : assignments) {
+        if (!live.count(assignment.primary_id)) {
             continue;
         }
-        ++missing;
-        // 确定性兼管者（FindCaretakerPrimary 唯一实现，与兼管自愈共用，
-        // 防两份推导漂移）。补建路径不查存活（记录存在即可承接，
-        // §16.15.3）；上界 group_count 排除跨代残留记录（原实现边界）。
-        const std::string caretaker = FindCaretakerPrimary(
-            view, r, group_count, /*members=*/nullptr);
-        if (caretaker.empty() || caretaker != config_.master_id) {
-            VLOG(1) << "assign phase repair skip rank=" << r
-                    << ": caretaker=" << caretaker << " (not me)";
-            continue;
-        }
-        RingSlotAssign assign;
-        assign.rank = r;
-        assign.primary_id = config_.master_id;
-        assign.state = static_cast<int32_t>(SlotState::kStable);
-        assign.epoch = 1;  // CreateRingSlotAssign 守卫：epoch=0 视为未设置
-        const ErrorCode err = EtcdViewStore::CreateRingSlotAssign(
-            config_.cluster_namespace, assign);
-        if (err == ErrorCode::OK) {
-            LOG(WARNING) << "CvmController repaired missing rank record: "
-                            "rank="
-                         << r << ", caretaker_primary="
-                         << config_.master_id;
-            changed = true;
-            ++repaired;
-        } else if (err != ErrorCode::ETCD_TRANSACTION_FAIL) {
-            LOG(WARNING) << "CvmController repair create rank=" << r
-                         << " failed: err=" << err;
-        }
-    }
-    LogStepOutcome(kPhaseRepair, changed ? kStepDone : kStepNoCandidate,
-                   "missing=" + std::to_string(missing) +
-                       ", repaired=" + std::to_string(repaired));
-    return changed;
-}
-
-int CvmController::ClaimDeadPrimaryRank(
-    const RingSlotsView& view,
-    const std::vector<MasterRegistration>& members) {
-    // ① primary 已死/为空的 rank（§16.18.2 步 1 / §16.18.3 待命者优先）：
-    // 直接 CAS kStable 接管（冷启动：数据依赖 segment 重建）。有存活 standby
-    // 的 rank 一律让位（standby 晋升零搬运优先，§16.15.8——本周期
-    // TryPromote 已先行，本路径只兜「无 standby」的空档）。迁移目标存活
-    // 的 kMigrating rank 让其 driver 完成接管（含源死亡收尾），不抢。
-    int live_primary = 0, target_alive = 0, standby_yield = 0;
-    for (const auto& a : view.assigns()) {
-        if (!a.primary_id.empty() &&
-            IsMemberAlive(members, a.primary_id)) {
-            ++live_primary;
-            VLOG(1) << "assign phase1 skip rank=" << a.rank
-                    << ": live primary " << a.primary_id;
-            continue;
-        }
-        if (static_cast<SlotState>(a.state) == SlotState::kMigrating &&
-            IsMemberAlive(members, a.migrating_to_id)) {
-            ++target_alive;
-            VLOG(1) << "assign phase1 skip rank=" << a.rank
-                    << ": migrating target alive " << a.migrating_to_id;
-            continue;
-        }
-        bool has_live_standby = false;
-        for (const auto& sid : a.standby_ids) {
-            if (IsMemberAlive(members, sid)) {
-                has_live_standby = true;
-                break;
+        for (const auto& standby : assignment.standby_ids) {
+            if (live.count(standby) &&
+                !SamePrimaryHost(assignment.primary_id, standby, addresses)) {
+                count_standby(assignment.primary_id, standby);
             }
         }
-        if (has_live_standby) {
-            ++standby_yield;
-            VLOG(1) << "assign phase1 skip rank=" << a.rank
-                    << ": live standby exists (promotion path owns it)";
-            continue;
-        }
-        std::vector<std::string> new_standbys;
-        for (const auto& sid : a.standby_ids) {
-            if (IsMemberAlive(members, sid)) {
-                new_standbys.push_back(sid);  // 防御：通常已空
-            }
-        }
-        // 接管以 kStable 覆盖可能的 kMigrating：intent 残留由
-        // AdoptRankViaCAS 幂等清理（§16.16.7，同晋升语义）。
-        RingSlotAssign out;
-        const ErrorCode err = EtcdViewStore::AdoptRankViaCAS(
-            config_.cluster_namespace, a.rank, a.epoch, config_.master_id,
-            SlotState::kStable, "", out, &new_standbys, "took over (cold)",
-            a.primary_id);
-        const bool done = err == ErrorCode::OK;
-        LogStepOutcome(kPhaseClaimDead, done ? kStepDone : kStepAbort,
-                       "rank=" + std::to_string(a.rank) +
-                           (done ? " adopted (cold start)"
-                                 : " CAS unresolved (see ownership log)"));
-        return done ? kStepDone : kStepAbort;
     }
-    LogStepOutcome(kPhaseClaimDead, kStepNoCandidate,
-                   "scanned=" + std::to_string(view.assigns().size()) +
-                       ", live_primary=" + std::to_string(live_primary) +
-                       ", migrating_target=" + std::to_string(target_alive) +
-                       ", standby_yield=" + std::to_string(standby_yield));
-    return kStepNoCandidate;
-}
-
-int CvmController::ClaimCaretakerRank(
-    const RingSlotsView& view,
-    const std::vector<MasterRegistration>& members) {
-    // ② 仍被存活兼管者持有的空 rank（primary_id 重复出现在更小 rank，
-    // §16.8.1 隐含判定 = 无原生 owner）：写 reshard_intent + CAS kMigrating
-    // 发起段级热迁移（§16.8.2）。intent 先行（崩溃安全：CAS 后意图仍在，
-    // driver 重启续传）；CAS 成功后 ComputeDesiredRole 认 migrating_to →
-    // 本机进入 serve 阶段，reshard driver 接管后续阶段。
-    int dead_or_empty = 0, migrating = 0, native_owned = 0;
-    for (const auto& a : view.assigns()) {
-        if (a.primary_id.empty() ||
-            !IsMemberAlive(members, a.primary_id)) {
-            ++dead_or_empty;
-            VLOG(1) << "assign phase2 skip rank=" << a.rank
-                    << ": primary dead or empty";
-            continue;
+    const auto standby_for = [&](uint32_t partition_id,
+                                 const std::string& owner) {
+        std::vector<std::string> candidates;
+        if (!StandbyMutualPairingEnabled() || members.size() <= 1) {
+            return candidates;
         }
-        if (static_cast<SlotState>(a.state) == SlotState::kMigrating) {
-            ++migrating;
-            VLOG(1) << "assign phase2 skip rank=" << a.rank
-                    << ": migration in progress";
-            continue;  // 迁移进行中（他方目标）
+        const auto current = std::find_if(
+            members.begin(), members.end(),
+            [&](const MasterRegistration& m) { return m.master_id == owner; });
+        if (current == members.end()) {
+            return candidates;
         }
-        bool caretaker_held = false;
-        for (const auto& b : view.assigns()) {
-            if (b.rank < a.rank && b.primary_id == a.primary_id) {
-                caretaker_held = true;
-                break;
-            }
-        }
-        if (!caretaker_held) {
-            ++native_owned;
-            VLOG(1) << "assign phase2 skip rank=" << a.rank
-                    << ": natively held by " << a.primary_id;
-            continue;  // 原生持有，不可认领
-        }
-        ReshardIntent intent;
-        intent.rank = a.rank;
-        intent.source_primary_id = a.primary_id;
-        intent.target_primary_id = config_.master_id;
-        ErrorCode cerr = EtcdViewStore::CreateReshardIntent(
-            config_.cluster_namespace, intent);
-        if (cerr == ErrorCode::ETCD_TRANSACTION_FAIL) {
-            // 已有意图：与本机认领一致（同源同目标）= 上次断点，续走；
-            // 否则他方在处理，让位。
-            std::vector<ReshardIntent> all;
-            ViewVersionId version = 0;
-            bool mine = false;
-            if (EtcdViewStore::LoadAllReshardIntents(config_.cluster_namespace,
-                                                    all,
-                                                    version) ==
-                ErrorCode::OK) {
-                for (const auto& i : all) {
-                    if (i.rank == intent.rank &&
-                        i.source_primary_id == intent.source_primary_id &&
-                        i.target_primary_id == config_.master_id) {
-                        mine = true;
-                        break;
+        std::set<std::string> used_hosts{addresses.at(owner)};
+        std::set<std::string> used_zones{current->availability_zone};
+        const auto select = [&](const std::string& id) {
+            candidates.push_back(id);
+            used_hosts.insert(addresses.at(id));
+            used_zones.insert(zones.at(id));
+        };
+        const auto previous = std::lower_bound(
+            assignments.begin(), assignments.end(), partition_id,
+            [](const auto& assignment, uint32_t id) {
+                return assignment.partition_id < id;
+            });
+        if (previous != assignments.end() &&
+            previous->partition_id == partition_id) {
+            for (const auto& id : previous->standby_ids) {
+                if (candidates.size() == config_.standby_copies) {
+                    break;
+                }
+                if (live.count(id) && !used_hosts.count(addresses.at(id))) {
+                    select(id);
+                    if (previous->primary_id != owner) {
+                        count_standby(owner, id);
                     }
                 }
             }
-            if (!mine) {
-                LogStepOutcome(kPhaseClaimCaretaker, kStepAbort,
-                               "rank=" + std::to_string(a.rank) +
-                                   ": intent held by another claim");
-                return kStepAbort;
+        }
+        while (candidates.size() < config_.standby_copies) {
+            const auto score = [&](const MasterRegistration& member) {
+                const auto& host = addresses.at(member.master_id);
+                const bool distinct_zone =
+                    !current->availability_zone.empty() &&
+                    !member.availability_zone.empty() &&
+                    !used_zones.count(member.availability_zone);
+                return std::tuple(!distinct_zone,
+                                  host_pair_load[{addresses.at(owner), host}],
+                                  standby_host_load[host],
+                                  standby_node_load[member.master_id],
+                                  member.create_revision, member.master_id);
+            };
+            const MasterRegistration* best = nullptr;
+            for (const auto& member : members) {
+                if (!used_hosts.count(addresses.at(member.master_id)) &&
+                    (!best || score(member) < score(*best))) {
+                    best = &member;
+                }
             }
-        } else if (cerr != ErrorCode::OK) {
-            LOG(WARNING) << "assign phase2 intent write failed: rank="
-                         << a.rank << ", err=" << cerr;
-            LogStepOutcome(kPhaseClaimCaretaker, kStepAbort,
-                           "rank=" + std::to_string(a.rank) +
-                               ": intent write failed");
-            return kStepAbort;
-        }
-        // 阶段 1（§16.8.2）：CAS kMigrating，primary 暂仍 = 兼管者（读不受
-        // 影响，源写由 kMigrating 冻结）。standby 列表保留（nullptr）。
-        // kMigrating 语义下不删 intent：intent 是 ReshardDriverLoop 的断点
-        // 续传依据。AdoptRankViaCAS 的 clear_intent 默认值是 true（晋升/
-        // 接管语义），不显式传 false 会把刚写的 intent 立即删掉——迁移
-        // 永远无人驱动，target 0 slot 卡死。
-        RingSlotAssign out;
-        const ErrorCode err = EtcdViewStore::AdoptRankViaCAS(
-            config_.cluster_namespace, a.rank, a.epoch, a.primary_id,
-            SlotState::kMigrating, config_.master_id, out, nullptr,
-            "claimed", a.primary_id, /*success_as_warning=*/false,
-            /*clear_intent=*/false);
-        if (err == ErrorCode::OK) {
-            LogStepOutcome(kPhaseClaimCaretaker, kStepDone,
-                           "rank=" + std::to_string(a.rank) +
-                               " claimed (reshard started from caretaker " +
-                               a.primary_id + ")");
-            return kStepDone;
-        }
-        // CAS 失配（含并发认领/晋升覆盖）：清掉本机意图，下轮重判。
-        (void)EtcdViewStore::DeleteReshardIntent(config_.cluster_namespace,
-                                                 a.rank);
-        LogStepOutcome(kPhaseClaimCaretaker, kStepAbort,
-                       "rank=" + std::to_string(a.rank) +
-                           " CAS unresolved (see ownership log), intent "
-                           "rolled back");
-        return kStepAbort;
-    }
-    LogStepOutcome(kPhaseClaimCaretaker, kStepNoCandidate,
-                   "scanned=" + std::to_string(view.assigns().size()) +
-                       ", dead_or_empty=" + std::to_string(dead_or_empty) +
-                       ", migrating=" + std::to_string(migrating) +
-                       ", native_owned=" + std::to_string(native_owned));
-    return kStepNoCandidate;
-}
-
-int CvmController::JoinAsStandby(
-    const RingSlotsView& view,
-    const std::vector<MasterRegistration>& members) {
-    // ③ primary 存活但无存活 standby 的 rank（§16.18.2 步 2，rank 升序）：
-    // CAS 加入 standby_ids（1:1 整体替换，§16.18.1；顺带清死亡 standby）。
-    // kMigrating 的 rank 跳过（迁移瞬态，完成后下周期补——注意：该「下周期
-    // 补」仅对 N+ 部署（成员数 > submaster_count，待命池非空）的未归属
-    // 候选者可达；submaster_count=N 满配部署下迁移完成的新 owner 属「已
-    // 归属」成员，被 TryAssignRankForSelf 阶段 0 门控挡在本 phase3 之外——
-    // 该缺口由已归属成员环互备配对（JoinAsStandbyRing，互备 1.1）补齐：
-    // 满 N 部署下由环拓扑指派各 rank 的 standby，开关见
-    // StandbyMutualPairingEnabled。
-    int dead_or_empty = 0, migrating = 0, already_paired = 0, self_primary = 0;
-    for (const auto& a : view.assigns()) {
-        if (a.primary_id.empty() || !IsMemberAlive(members, a.primary_id)) {
-            ++dead_or_empty;
-            VLOG(1) << "assign phase3 skip rank=" << a.rank
-                    << ": primary dead or empty";
-            continue;
-        }
-        // 防自配对：本机是该 rank 的 primary 时不能同时担任其 standby
-        //（当前门控下未归属候选者不会命中；为未来放开已归属成员互备
-        // 预置的防御）。
-        if (a.primary_id == config_.master_id) {
-            ++self_primary;
-            VLOG(1) << "assign phase3 skip rank=" << a.rank
-                    << ": self is primary";
-            continue;
-        }
-        if (static_cast<SlotState>(a.state) == SlotState::kMigrating) {
-            ++migrating;
-            VLOG(1) << "assign phase3 skip rank=" << a.rank
-                    << ": migration in progress";
-            continue;
-        }
-        bool has_live_standby = false;
-        for (const auto& sid : a.standby_ids) {
-            if (IsMemberAlive(members, sid)) {
-                has_live_standby = true;
+            if (!best) {
                 break;
             }
+            select(best->master_id);
+            count_standby(owner, best->master_id);
         }
-        if (has_live_standby) {
-            ++already_paired;
-            VLOG(1) << "assign phase3 skip rank=" << a.rank
-                    << ": live standby exists";
-            continue;
+        return candidates;
+    };
+    size_t under_replicated = 0;
+    const auto check_coverage = [&](const std::vector<std::string>& standbys) {
+        if (StandbyMutualPairingEnabled() &&
+            standbys.size() < config_.standby_copies) {
+            ++under_replicated;
         }
-        std::vector<std::string> new_standbys{config_.master_id};
-        RingSlotAssign out;
-        const ErrorCode err = EtcdViewStore::CASSwitchRingSlotOwner(
-            config_.cluster_namespace, a.rank, a.epoch, a.primary_id,
-            static_cast<SlotState>(a.state), a.migrating_to_id, out,
-            &new_standbys);
-        if (err == ErrorCode::OK) {
-            LogStepOutcome(kPhaseJoinStandby, kStepDone,
-                           "rank=" + std::to_string(a.rank) +
-                               " joined as standby (1:1 pairing), primary=" +
-                               a.primary_id +
-                               ", new_epoch=" + std::to_string(out.epoch));
-            return kStepDone;
-        }
-        if (err != ErrorCode::STALE_ROUTE) {
-            LOG(WARNING) << "CvmController standby-join CAS failed: rank="
-                         << a.rank << ", err=" << err;
-        }
-        LogStepOutcome(kPhaseJoinStandby, kStepAbort,
-                       "rank=" + std::to_string(a.rank) +
-                           " CAS unresolved (contested or raced)");
-        return kStepAbort;  // 满配或被抢：待命 / 下周期重判
-    }
-    LogStepOutcome(kPhaseJoinStandby, kStepNoCandidate,
-                   "scanned=" + std::to_string(view.assigns().size()) +
-                       ", dead_or_empty=" + std::to_string(dead_or_empty) +
-                       ", migrating=" + std::to_string(migrating) +
-                       ", already_paired=" + std::to_string(already_paired) +
-                       ", self_primary=" + std::to_string(self_primary));
-    return kStepNoCandidate;
-}
-
-int CvmController::JoinAsStandbyRing(
-    const RingSlotsView& view,
-    const std::vector<MasterRegistration>& members,
-    uint32_t group_count) {
-    // 已归属成员环互备（互备 1.1，调用方已验证开关 + 已归属身份）：
-    //   - 指派规则（确定性推导，免协商免竞争）：rank r 的唯一指派候选者
-    //     = 沿 rank 升序环找下一个「有存活 primary 的 rank」的 primary；
-    //     候选者与目标 primary 同机（跨机约束，SamePrimaryHost 保守语义）
-    //     或即目标 primary 兼任自身（caretaker 多 rank）时顺延下一个；
-    //     全环顺延失败 → 该 rank 本周期不配对。
-    //   - 仅「指派候选者 == 本机」才 CAS（1:1 整体替换，同阶段 ③ 语义，
-    //     顺带清死亡 standby）。指派唯一 → 全集群对同一 rank 唯一写者，
-    //     CAS 冲突仅来自并发写（epoch 竞态），kStepAbort 下周期重判。
-    //   - 已有存活 standby 的 rank 不强制重拓扑：防成员变动期配对抖动，
-    //     旧配对保持到该 standby 自然死亡后由新指派接续。
-    //   - 单周期单动作（与阶段 ①-③ 一致）：多 rank 指派（caretaker
-    //     场景本机可被指派多个 rank）跨多个周期逐步配齐。
-    //   - kMigrating 跳过（迁移瞬态，完成后下周期重判）；本机是迁移目标
-    //     不影响配对资格（standby 职责仅与目标 rank 相关）。
-    if (group_count == 0) {
-        return kStepNoCandidate;
-    }
-    // rank 升序快照（确定性单动作顺序 + 环顺延查找）。
-    std::map<uint32_t, const RingSlotAssign*> by_rank;
-    for (const auto& na : view.assigns()) {
-        by_rank.emplace(na.rank, &na);
-    }
-    // master_id → address（跨机判定用；members 为存活全集，查找必中）。
-    std::map<std::string, std::string> address_by_master;
-    for (const auto& m : members) {
-        address_by_master.emplace(m.master_id, m.address);
-    }
-
-    int dead_or_empty = 0, migrating = 0, already_paired = 0, self_primary = 0,
-        same_host_skip = 0, not_designated = 0;
-    for (const auto& [rank, ap] : by_rank) {
-        (void)rank;
-        const RingSlotAssign& a = *ap;
-        if (a.primary_id.empty() || !IsMemberAlive(members, a.primary_id)) {
-            ++dead_or_empty;
-            continue;
-        }
-        if (static_cast<SlotState>(a.state) == SlotState::kMigrating) {
-            ++migrating;  // 迁移瞬态：完成后下周期重判
-            continue;
-        }
-        bool has_live_standby = false;
-        for (const auto& sid : a.standby_ids) {
-            if (IsMemberAlive(members, sid)) {
-                has_live_standby = true;
-                break;
+    };
+    const auto report_coverage = [&] {
+        if (under_replicated != last_under_replicated_) {
+            if (under_replicated != 0) {
+                LOG(WARNING)
+                    << "Partitions without the requested cross-host standby "
+                       "count"
+                    << ", partitions=" << under_replicated
+                    << ", configured_standbys=" << config_.standby_copies;
             }
+            last_under_replicated_ = under_replicated;
         }
-        if (has_live_standby) {
-            ++already_paired;  // 不强制重拓扑：旧配对保持到自然死亡
-            continue;
-        }
-        if (a.primary_id == config_.master_id) {
-            ++self_primary;  // 防自配对（caretaker 顺延链可达自身）
-            continue;
-        }
-        // 环指派 + 跨机顺延：推导本 rank 的唯一指派候选者。
-        std::string designated;
-        for (uint32_t step = 1; step < group_count; ++step) {
-            const uint32_t next_rank = (a.rank + step) % group_count;
-            const auto next_it = by_rank.find(next_rank);
-            if (next_it == by_rank.end()) {
-                continue;  // 记录缺失（防御：阶段 0 已补建）：顺延
-            }
-            const std::string& cand = next_it->second->primary_id;
-            if (cand.empty() || !IsMemberAlive(members, cand)) {
-                continue;  // 该 rank 无存活 primary：顺延
-            }
-            if (cand == a.primary_id) {
-                continue;  // 目标 primary 兼任（caretaker 多 rank）：顺延
-            }
-            if (SamePrimaryHost(cand, a.primary_id, address_by_master)) {
-                ++same_host_skip;  // 跨机约束：同机顺延
-                continue;
-            }
-            designated = cand;
-            break;
-        }
-        if (designated != config_.master_id) {
-            // 空候选（单成员/全同机）或指派他人：不动（指派者自会处理）。
-            ++not_designated;
-            continue;
-        }
-        // 指派本机：CAS 加入 standby_ids（1:1 整体替换，同阶段 ③ 原语）。
-        std::vector<std::string> new_standbys{config_.master_id};
-        RingSlotAssign out;
-        const ErrorCode err = EtcdViewStore::CASSwitchRingSlotOwner(
-            config_.cluster_namespace, a.rank, a.epoch, a.primary_id,
-            static_cast<SlotState>(a.state), a.migrating_to_id, out,
-            &new_standbys);
-        if (err == ErrorCode::OK) {
-            LogStepOutcome(kPhaseJoinStandbyRing, kStepDone,
-                           "rank=" + std::to_string(a.rank) +
-                               " joined as standby (ring pairing), primary=" +
-                               a.primary_id +
-                               ", new_epoch=" + std::to_string(out.epoch));
-            return kStepDone;
-        }
-        if (err != ErrorCode::STALE_ROUTE) {
-            LOG(WARNING) << "CvmController standby-ring-join CAS failed: rank="
-                         << a.rank << ", err=" << err;
-        }
-        LogStepOutcome(kPhaseJoinStandbyRing, kStepAbort,
-                       "rank=" + std::to_string(a.rank) +
-                           " CAS unresolved (contested or raced)");
-        return kStepAbort;  // 满配或被抢：下周期重判
-    }
-    LogStepOutcome(kPhaseJoinStandbyRing, kStepNoCandidate,
-                   "scanned=" + std::to_string(by_rank.size()) +
-                       ", dead_or_empty=" + std::to_string(dead_or_empty) +
-                       ", migrating=" + std::to_string(migrating) +
-                       ", already_paired=" + std::to_string(already_paired) +
-                       ", self_primary=" + std::to_string(self_primary) +
-                       ", same_host_skip=" + std::to_string(same_host_skip) +
-                       ", not_designated=" + std::to_string(not_designated));
-    return kStepNoCandidate;
-}
-
-bool CvmController::TryDesignatedTakeover(
-    const std::vector<MasterRegistration>& members) {
-    // 快照视图。缓存空 = 模型未启用。
-    const RingSlotsView view = BuildRingSlotsView();
-    if (!view.active()) {
-        return false;
-    }
-
-    // 待命池非空时由补位路径（TryAssignRankForSelf ①，待命者优先，
-    // §16.18.3）处理；兼管自愈仅在待命池空时兜底（§16.8.3）。
-    for (const auto& m : members) {
-        if (!view.is_assigned(m.master_id)) {
-            LogStepOutcome(kPhaseTakeover, kStepNoCandidate,
-                           "standby pool non-empty (assignment path owns "
-                           "the vacancy)");
+    };
+    bool changed = false;
+    bool bootstrap_batch = false;
+    if (layout_.fixed_partitions() && existing.size() < assignment_count) {
+        RouteTable table;
+        std::string raw;
+        const auto err = EtcdViewStore::LoadRouteTable(ns, table, raw);
+        if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST) {
             return false;
         }
+        bootstrap_batch = err == ErrorCode::ETCD_KEY_NOT_EXIST;
     }
-
-    // 兼管自愈可观测性统计（出口 LogStepOutcome 汇总，VLOG(1) 逐候选）。
-    int alive_or_empty = 0, migrating_target = 0, has_standby = 0,
-        not_designated = 0;
-    for (const auto& a : view.assigns()) {
-        if (a.primary_id.empty() || IsMemberAlive(members, a.primary_id)) {
-            ++alive_or_empty;
-            VLOG(1) << "designated takeover skip rank=" << a.rank
-                    << ": primary alive or empty";
+    std::vector<PartitionAssign> initial_batch;
+    for (uint32_t partition_id = 0;
+         partition_id < assignment_count && running_.load();
+         ++partition_id) {
+        if (existing.count(partition_id)) {
             continue;
         }
-        if (static_cast<SlotState>(a.state) == SlotState::kMigrating &&
-            IsMemberAlive(members, a.migrating_to_id)) {
-            ++migrating_target;
-            VLOG(1) << "designated takeover skip rank=" << a.rank
-                    << ": migrating target alive " << a.migrating_to_id;
-            continue;  // 迁移目标存活：其 driver 会完成接管
+        PartitionAssign initial;
+        initial.partition_id = partition_id;
+        initial.primary_id = members[partition_id % members.size()].master_id;
+        initial.standby_ids = standby_for(partition_id, initial.primary_id);
+        check_coverage(initial.standby_ids);
+        initial.epoch = 1;
+        if (bootstrap_batch) {
+            initial_batch.push_back(std::move(initial));
+            if (initial_batch.size() == 32) {
+                if (EtcdViewStore::CreatePartitionAssignments(
+                        ns, initial_batch, fence) != ErrorCode::OK) {
+                    return changed;
+                }
+                changed = true;
+                initial_batch.clear();
+            }
+            continue;
         }
-        bool has_live_standby = false;
-        for (const auto& sid : a.standby_ids) {
-            if (IsMemberAlive(members, sid)) {
-                has_live_standby = true;
-                break;
+        if (EtcdViewStore::CreatePartitionAssign(ns, initial, fence) !=
+            ErrorCode::OK) {
+            return changed;
+        }
+        changed = true;
+    }
+    if (!initial_batch.empty() && running_.load()) {
+        if (EtcdViewStore::CreatePartitionAssignments(ns, initial_batch,
+                                                      fence) != ErrorCode::OK) {
+            return changed;
+        }
+        changed = true;
+    }
+    if (changed || bootstrap_batch) {
+        report_coverage();
+        return changed;
+    }
+    if (!oplog_fences_initialized_) {
+        std::map<uint32_t, std::string> fences;
+        if (EtcdViewStore::LoadPartitionOpLogFences(ns, fences) !=
+            ErrorCode::OK) {
+            return false;
+        }
+        for (const auto& a : assignments) {
+            const auto current = fences.find(a.partition_id);
+            if (current != fences.end() &&
+                current->second ==
+                    PartitionOpLogFenceValue(a.primary_id, a.epoch)) {
+                continue;
+            }
+            PartitionAssign persisted;
+            if (EtcdViewStore::CASSwitchPartitionOwner(
+                    ns, a, a.primary_id, static_cast<PartitionState>(a.state),
+                    a.migrating_to_id, persisted, nullptr, fence,
+                    a.recovery_source_id) != ErrorCode::OK) {
+                return changed;
+            }
+            changed = true;
+        }
+        oplog_fences_initialized_ = true;
+    }
+    std::set<uint32_t> reshard_partitions;
+    for (const auto& intent : leader_intents_) {
+        reshard_partitions.insert(intent.partition_id);
+    }
+    const auto ready = [&](const PartitionAssign& a, const std::string& id) {
+        const auto term = live.find(id);
+        if (term == live.end()) {
+            return PartitionReadiness::kPending;
+        }
+        const auto report = leader_readiness_.find(a.partition_id);
+        if (report == leader_readiness_.end() || a.mod_revision <= 0) {
+            return PartitionReadiness::kPending;
+        }
+        return ClassifyPartitionReadiness(report->second, id, a.mod_revision,
+                                          term->second);
+    };
+    const auto readiness_compare = [&](const PartitionAssign& assignment) {
+        return EtcdHelper::TxnCompare{
+            PartitionReadyKey(ns, assignment.partition_id,
+                              layout_.fixed_partitions()),
+            CvmCompare::kValueEquals, leader_readiness_.at(assignment.partition_id)};
+    };
+    for (const auto& a : assignments) {
+        PartitionAssign result;
+        const auto record = std::make_pair(a.primary_id, a.partition_id);
+        const bool migrating =
+            a.state == static_cast<int32_t>(PartitionState::kMigrating);
+        const bool staging = migrating && (a.migrating_to_id.empty() ||
+                                           a.migrating_to_id == a.primary_id);
+        auto handoff = pending_handoffs_.find(a.partition_id);
+        if (staging) {
+            if (handoff == pending_handoffs_.end() ||
+                handoff->second.owner != a.primary_id) {
+                pending_handoffs_.insert_or_assign(
+                    a.partition_id, PendingHandoff{a.primary_id, now});
+            } else if (!handoff->second.overdue &&
+                       now - handoff->second.since >
+                           kDeadPrimaryTakeoverTimeout) {
+                handoff->second.overdue = true;
+                const auto report = ready(a, a.primary_id);
+                LOG(WARNING)
+                    << "event=partition_handoff_overdue namespace=" << ns
+                    << " partition_id=" << a.partition_id
+                    << " owner=" << a.primary_id << " epoch=" << a.epoch
+                    << " assignment_rev=" << a.mod_revision
+                    << " leader_term=" << fence.term << " readiness="
+                    << (report == PartitionReadiness::kReady ? "received"
+                        : report == PartitionReadiness::kHistoryLost
+                            ? "history_lost"
+                            : "pending")
+                    << " elapsed_ms="
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now - handoff->second.since)
+                           .count();
+                HAMetricManager::instance().update_submaster_runtime(
+                    [](auto& metrics) { ++metrics.handoffs_overdue; });
+            }
+        } else {
+            next_cold_start_warning_.erase(a.partition_id);
+            if (handoff != pending_handoffs_.end()) {
+                if (!migrating && handoff->second.owner == a.primary_id) {
+                    const auto elapsed =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now - handoff->second.since);
+                    HAMetricManager::instance().update_submaster_runtime(
+                        [&](auto& metrics) {
+                            ++metrics.handoffs_ready;
+                            metrics.handoff_duration_ms += elapsed.count();
+                        });
+                }
+                pending_handoffs_.erase(handoff);
             }
         }
-        if (has_live_standby) {
-            ++has_standby;
-            VLOG(1) << "designated takeover skip rank=" << a.rank
-                    << ": live standby exists (promotion path owns it)";
-            continue;  // standby 晋升路径（TryPromote）负责
+        if (!live.count(a.primary_id)) {
+            const auto since =
+                dead_primary_since_.try_emplace(record, now).first;
+            const auto elapsed = now - since->second;
+            if (elapsed < std::chrono::seconds(1)) {
+                continue;
+            }
+            std::string next;
+            const bool window_expired = elapsed >= kDeadPrimaryTakeoverTimeout;
+            bool has_live_standby = false;
+            for (const auto& id : a.standby_ids) {
+                if (!live.count(id)) {
+                    continue;
+                }
+                has_live_standby = true;
+                if (!config_.enable_partition_oplog ||
+                    StandbyNearDurable(ns, a, id,
+                                       config_.standby_max_lag_batches)) {
+                    next = id;
+                    break;
+                }
+            }
+            const auto path = ChooseTakeoverPath(
+                !next.empty(), has_live_standby, window_expired);
+            if (path == TakeoverPath::kWaitForStandby) {
+                continue;
+            }
+            if (path != TakeoverPath::kWarmStandby) {
+                const auto least =
+                    std::min_element(members.begin(), members.end(),
+                                     [&](const auto& l, const auto& r) {
+                                         return owner_load.at(l.master_id) <
+                                                owner_load.at(r.master_id);
+                                     });
+                next = least->master_id;
+            }
+            auto backups = standby_for(a.partition_id, next);
+            const auto err = EtcdViewStore::CASSwitchPartitionOwner(
+                ns, a, next, PartitionState::kMigrating, {}, result, &backups,
+                fence, a.primary_id, true, nullptr, nullptr,
+                {RegistrationCompare(ns, a.primary_id, 0),
+                 RegistrationCompare(ns, next, live.at(next))});
+            if (err == ErrorCode::OK) {
+                LOG(INFO)
+                    << "event=partition_takeover partition_id="
+                    << a.partition_id << " path=" << TakeoverPathName(path)
+                    << " namespace=" << ns << " from=" << a.primary_id
+                    << " to=" << next << " old_epoch=" << a.epoch
+                    << " epoch=" << result.epoch
+                    << " assignment_rev=" << a.mod_revision
+                    << " leader_term=" << fence.term
+                    << " standby_count=" << backups.size()
+                    << " max_lag_batches=" << config_.standby_max_lag_batches
+                    << " owner_absent_ms="
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(
+                           elapsed)
+                           .count();
+                ++owner_load[next];
+                leader_inputs_generation_.fetch_add(1);
+                dead_primary_since_.erase(since);
+                next_snapshot_check_[a.partition_id] = now;
+                changed = true;
+            } else if (err != ErrorCode::STALE_ROUTE) {
+                LOG_EVERY_N(WARNING, 100)
+                    << "event=partition_takeover_failed namespace=" << ns
+                    << " partition_id=" << a.partition_id
+                    << " from=" << a.primary_id << " to=" << next
+                    << " epoch=" << a.epoch
+                    << " assignment_rev=" << a.mod_revision
+                    << " leader_term=" << fence.term << " error=" << err;
+            }
+            continue;
         }
-        // 确定性接管者（§16.8.1/§16.8.3）：r>0 → 前一个有存活 primary 的
-        // rank 的 primary；rank0 断链 → 最小有存活 primary 的 rank 的
-        // primary。FindCaretakerPrimary 唯一实现（与缺 rank 补建共用，
-        // 传 members 查存活 + 无上界，与原散落实现逐条对照）。
-        const std::string designated = FindCaretakerPrimary(
-            view, a.rank, std::numeric_limits<uint32_t>::max(), &members);
-        if (designated.empty() || designated != config_.master_id) {
-            ++not_designated;
-            VLOG(1) << "designated takeover skip rank=" << a.rank
-                    << ": designated=" << designated << " (not me)";
-            continue;  // 本机非指定接管者：由其本机执行（单一写者）
+        dead_primary_since_.erase(record);
+        if (migrating) {
+            if (!a.migrating_to_id.empty()) {
+                const bool installed = a.primary_id == a.migrating_to_id;
+                if (ready(a, a.migrating_to_id) == PartitionReadiness::kReady &&
+                    (installed || !config_.enable_partition_oplog ||
+                     StandbyNearDurable(ns, a, a.migrating_to_id, 0))) {
+                    auto backups =
+                        standby_for(a.partition_id, a.migrating_to_id);
+                    const std::vector<int64_t> no_failures;
+                    std::vector<EtcdHelper::TxnCompare> compares{
+                        readiness_compare(a),
+                        RegistrationCompare(ns, a.migrating_to_id,
+                                            live.at(a.migrating_to_id))};
+                    if (!installed) {
+                        compares.push_back(RegistrationCompare(
+                            ns, a.primary_id, live.at(a.primary_id)));
+                    }
+                    if (EtcdViewStore::CASSwitchPartitionOwner(
+                            ns, a, a.migrating_to_id,
+                            installed ? PartitionState::kStable
+                                      : PartitionState::kMigrating,
+                            installed ? std::string{} : a.migrating_to_id,
+                            result, &backups, fence, {}, installed, nullptr,
+                            installed ? &no_failures : nullptr,
+                            std::move(compares)) ==
+                        ErrorCode::OK) {
+                        LOG(INFO)
+                            << "event=partition_migration "
+                            << "partition_id=" << a.partition_id
+                            << " phase=" << (installed ? "stable" : "cutover")
+                            << " namespace=" << ns
+                            << " target=" << a.migrating_to_id
+                            << " epoch=" << result.epoch
+                            << " leader_term=" << fence.term;
+                        next_snapshot_check_[a.partition_id] = now;
+                        changed = true;
+                    }
+                }
+            } else {
+                const auto status = ready(a, a.primary_id);
+                if (status == PartitionReadiness::kReady) {
+                    const auto error = EtcdViewStore::CASSwitchPartitionOwner(
+                        ns, a, a.primary_id, PartitionState::kStable,
+                        {}, result, nullptr, fence, {}, true, nullptr, nullptr,
+                        {readiness_compare(a), RegistrationCompare(
+                            ns, a.primary_id, live.at(a.primary_id))});
+                    changed = changed || error == ErrorCode::OK;
+                } else if (status == PartitionReadiness::kHistoryLost) {
+                    std::vector<EtcdHelper::TxnCompare> recovery_compares{
+                        readiness_compare(a), RegistrationCompare(
+                            ns, a.primary_id, live.at(a.primary_id))};
+                    bool all_standbys_lost = true;
+                    bool attempted_alternate = false;
+                    for (const auto& sid : a.standby_ids) {
+                        if (sid == a.primary_id) continue;
+                        const auto member = live.find(sid);
+                        if (member == live.end()) {
+                            recovery_compares.push_back(
+                                RegistrationCompare(ns, sid, 0));
+                            continue;
+                        }
+                        const auto gap = ReadStandbyGap(ns, a, sid);
+                        if (gap && gap->history_lost) {
+                            recovery_compares.push_back(RegistrationCompare(
+                                ns, sid, member->second));
+                            recovery_compares.push_back(gap->compare);
+                            continue;
+                        }
+                        all_standbys_lost = false;
+                        EtcdHelper::TxnCompare durable_compare;
+                        if (gap && StandbyNearDurable(ns, a, sid, 0,
+                                                     &durable_compare,
+                                                     &*gap)) {
+                            auto backups = standby_for(a.partition_id, sid);
+                            const auto error = EtcdViewStore::CASSwitchPartitionOwner(
+                                ns, a, sid, PartitionState::kMigrating, {}, result,
+                                &backups, fence, a.recovery_source_id, true,
+                                nullptr, nullptr,
+                                {readiness_compare(a), RegistrationCompare(
+                                     ns, a.primary_id, live.at(a.primary_id)),
+                                 RegistrationCompare(ns, sid, member->second),
+                                 gap->compare, std::move(durable_compare)});
+                            if (error == ErrorCode::OK) {
+                                changed = true;
+                                LOG(INFO) << "event=partition_recovery_alternate"
+                                          << " partition_id=" << a.partition_id
+                                          << " from=" << a.primary_id << " to=" << sid
+                                          << " epoch=" << result.epoch;
+                            }
+                            attempted_alternate = true;
+                            break;
+                        }
+                    }
+                    // A live standby with unknown or incomplete replay can
+                    // still recover. Require a gap report from each before
+                    // discarding history, and compare them in the same CAS.
+                    if (attempted_alternate || !all_standbys_lost) continue;
+                    const auto key = BuildDurablePrefixKey(
+                        ns, PartitionOpLogSourceId(a.partition_id));
+                    std::string raw;
+                    EtcdRevisionId revision = 0;
+                    DurablePrefix cursor;
+                    auto error =
+                        EtcdHelper::Get(key.data(), key.size(), raw, revision);
+                    const char* step = "read durable prefix";
+                    if (error == ErrorCode::OK) {
+                        step = "decode durable prefix";
+                        if (!DecodeDurablePrefix(raw, &cursor) ||
+                            cursor.batch_id == 0 || cursor.last_seq == 0 ||
+                            cursor.batch_id == UINT64_MAX ||
+                            cursor.last_seq == UINT64_MAX) {
+                            error = ErrorCode::DESERIALIZE_FAIL;
+                        }
+                    }
+                    if (error == ErrorCode::OK) {
+                        step = "validate compaction floor";
+                        const auto floor_key =
+                            ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                                ns, PartitionOpLogSourceId(a.partition_id));
+                        std::string floor_raw;
+                        const auto read =
+                            EtcdHelper::Get(floor_key.data(), floor_key.size(),
+                                            floor_raw, revision);
+                        if (read == ErrorCode::OK) {
+                            uint64_t floor = 0;
+                            const auto end =
+                                floor_raw.data() + floor_raw.size();
+                            const auto parsed =
+                                std::from_chars(floor_raw.data(), end, floor);
+                            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                                floor > cursor.batch_id) {
+                                error = ErrorCode::DESERIALIZE_FAIL;
+                            }
+                        } else if (read != ErrorCode::ETCD_KEY_NOT_EXIST) {
+                            error = read;
+                        }
+                    }
+                    if (error == ErrorCode::OK) {
+                        step = "commit cold start";
+                        error = EtcdViewStore::CASSwitchPartitionOwner(
+                            ns, a, a.primary_id, PartitionState::kMigrating, {},
+                            result, nullptr, fence, a.recovery_source_id, true,
+                            &raw, nullptr, std::move(recovery_compares));
+                    }
+                    if (error == ErrorCode::STALE_ROUTE) {
+                        leader_inputs_generation_.fetch_add(1);
+                        leader_ring_refresh_pending_ = true;
+                    }
+                    if (error == ErrorCode::OK) {
+                        next_cold_start_warning_.erase(a.partition_id);
+                        HAMetricManager::instance().update_submaster_runtime(
+                            [](auto& metrics) { ++metrics.cold_starts; });
+                        std::string estimate;
+                        const auto estimate_key = PartitionObjectEstimateKey(
+                            ns, a.partition_id, layout_.fixed_partitions());
+                        if (EtcdHelper::Get(estimate_key.data(),
+                                            estimate_key.size(), estimate,
+                                            revision) != ErrorCode::OK) {
+                            estimate = "unavailable";
+                        }
+                        LOG(ERROR)
+                            << "Cold cache after missing partition history"
+                            << " partition_id=" << a.partition_id
+                            << ", owner=" << a.primary_id
+                            << ", old_epoch=" << a.epoch
+                            << ", new_epoch=" << result.epoch
+                            << ", durable_batch=" << cursor.batch_id
+                            << ", estimated_lost_objects=" << estimate;
+                        next_snapshot_check_[a.partition_id] = now;
+                        changed = true;
+                    } else if (auto& next_warning =
+                                   next_cold_start_warning_[a.partition_id];
+                               now >= next_warning) {
+                        // Keep the route fenced until a consistent cursor is
+                        // available. Old records still use this stream.
+                        next_warning = now + std::chrono::seconds(30);
+                        LOG(ERROR)
+                            << "Partition cold start blocked, partition_id="
+                            << a.partition_id << ", owner=" << a.primary_id
+                            << ", epoch=" << a.epoch << ", step=" << step
+                            << ", error=" << error;
+                        HAMetricManager::instance().update_submaster_runtime(
+                            [](auto& metrics) {
+                                ++metrics.cold_start_blocked;
+                            });
+                    }
+                }
+            }
+            continue;
         }
-        // 兼管者冷启动接管（§16.8.3）：本地无该段回放数据，MarkSlotsReady
-        // + segment 重建；standby 全死（门控），整体清空。intent 残留由
-        // AdoptRankViaCAS 幂等清理。
-        std::vector<std::string> new_standbys;
-        RingSlotAssign out;
-        const ErrorCode err = EtcdViewStore::AdoptRankViaCAS(
-            config_.cluster_namespace, a.rank, a.epoch, config_.master_id,
-            SlotState::kStable, "", out, &new_standbys,
-            "caretaker takeover", a.primary_id,
-            /*success_as_warning=*/true);
-        if (err == ErrorCode::OK) {
-            LogStepOutcome(kPhaseTakeover, kStepDone,
-                           "rank=" + std::to_string(a.rank) +
-                               " caretaker takeover (dead primary " +
-                               a.primary_id + ")");
-            return true;
+        if (a.migrating_to_id.empty() &&
+            !reshard_partitions.count(a.partition_id)) {
+            auto backups = standby_for(a.partition_id, a.primary_id);
+            check_coverage(backups);
+            if (backups != a.standby_ids) {
+                changed = EtcdViewStore::CASSwitchPartitionOwner(
+                              ns, a, a.primary_id, PartitionState::kStable, {},
+                              result, &backups, fence) == ErrorCode::OK ||
+                          changed;
+            }
         }
-        if (err == ErrorCode::STALE_ROUTE) {
-            LogStepOutcome(kPhaseTakeover, kStepAbort,
-                           "rank=" + std::to_string(a.rank) +
-                               " lost CAS race (another master took over)");
-            return false;  // 他方已处理（快照滞后），下周期收敛
-        }
-        LogStepOutcome(kPhaseTakeover, kStepAbort,
-                       "rank=" + std::to_string(a.rank) +
-                           " takeover CAS failed (see ownership log)");
-        return false;
     }
-    LogStepOutcome(kPhaseTakeover, kStepNoCandidate,
-                   "scanned=" + std::to_string(view.assigns().size()) +
-                       ", alive_or_empty=" + std::to_string(alive_or_empty) +
-                       ", migrating_target=" +
-                       std::to_string(migrating_target) +
-                       ", has_standby=" + std::to_string(has_standby) +
-                       ", not_designated=" +
-                       std::to_string(not_designated));
-    return false;
+    report_coverage();
+    return changed;
 }
 
 void CvmController::ReconcileRole() {
-    // §16.15.4：晋升 CAS 先于角色切换。本机是「已死 primary」的最高优先
-    // 存活 standby 时先抢 rank；抢到后 ComputeDesiredRole 才会判 kPrimary，
-    // 保证 serving 以「CAS 已成功」为前提（防幽灵 primary）。
-    // 周期内动作优先级（§16.15.8 / §16.18.2）：standby 晋升（含 30s 越权
-    // 兜底）> 待命者补位/原生认领（bootstrap / 冷启动接管 / 热迁移认领 /
-    // standby 补位）> 兼管自愈（待命池空时兜底）。三者均幂等 CAS，并发
-    // 调用（watch + 周期双触发）由 epoch CAS 互斥。
-    bool view_changed = false;
-    {
-        std::vector<MasterRegistration> members;
-        if (LoadRankedMembers(members)) {
-            view_changed = TryPromoteDeadPrimaryRanks(members);
-            view_changed = TryAssignRankForSelf(members) || view_changed;
-            view_changed = TryDesignatedTakeover(members) || view_changed;
-        }
-    }
-    if (view_changed) {
-        RefreshRingSlotsCache();
-    }
-
     const MasterRole desired = ComputeDesiredRole();
     MasterRole current = current_role_.load();
     if (desired == current) {
@@ -2075,26 +1664,1358 @@ void CvmController::ReconcileRole() {
     if (!current_role_.compare_exchange_strong(current, desired)) {
         return;
     }
-    LOG(INFO) << "CvmController role decision: master_id="
-              << config_.master_id << ", current="
-              << static_cast<int32_t>(current)
-              << ", desired=" << static_cast<int32_t>(desired)
-              << ", submaster_count=" << config_.submaster_count;
+    LOG(INFO) << "CvmController role decision: master_id=" << config_.master_id
+              << ", current=" << static_cast<int32_t>(current)
+              << ", desired=" << static_cast<int32_t>(desired);
+    (void)EtcdViewStore::UpdateMasterRole(config_.cluster_namespace,
+                                          config_.master_id, desired,
+                                          registration_revision_.load());
     if (delegate_) {
         delegate_->OnRoleChanged(desired);
     }
 }
 
 void CvmController::MembershipLoop() {
+    // Each producer still owns its existing key. Watch changes to the small
+    // control inputs so a leader can reload them once per change or reconnect.
+    const std::string keys[] = {
+        PartitionReadyPrefix(config_.cluster_namespace,
+                             layout_.fixed_partitions()),
+        ReshardIntentPrefix(config_.cluster_namespace),
+        RebalanceControlKey(config_.cluster_namespace)};
+    struct Subscription {
+        CvmController* controller{nullptr};
+        std::atomic<bool> broken{true};
+        bool armed{false};
+    };
+    Subscription subscriptions[3];
+    const auto callback = [](void* ctx, const char*, size_t, const char*,
+                             size_t, int event, int64_t) {
+        auto& subscription = *static_cast<Subscription*>(ctx);
+        if (event == kWatchEventBroken) {
+            subscription.broken.store(true);
+        }
+        subscription.controller->leader_inputs_generation_.fetch_add(1);
+        if (subscription.controller->IsLeader()) {
+            subscription.controller->NotifyRebalanceControlChanged();
+        }
+    };
+    for (auto& subscription : subscriptions) {
+        subscription.controller = this;
+    }
     while (running_.load()) {
         ReconcileRole();
-        // 周期全量兜底（§16.19.3 fail-safe）：watch 丢失事件时下一周期
-        // 收敛。G 条记录的 LoadAll，量级安全。
-        RefreshRingSlotsCache();
-
+        for (size_t i = 0; i < std::size(keys) && running_.load(); ++i) {
+            auto& subscription = subscriptions[i];
+            if (!subscription.broken.exchange(false)) {
+                continue;
+            }
+            const auto& key = keys[i];
+            if (subscription.armed) {
+                (void)EtcdHelper::StopWatchWithPrefix(key, kWatchStopTimeoutMs);
+                subscription.armed = false;
+                subscription.broken.store(false);
+            }
+            if (EtcdHelper::WatchWithPrefixFromRevision(
+                    key.data(), key.size(), 0, &subscription, callback) !=
+                ErrorCode::OK) {
+                subscription.broken.store(true);
+                continue;
+            }
+            subscription.armed = true;
+            leader_inputs_generation_.fetch_add(1);
+            if (IsLeader()) {
+                NotifyRebalanceControlChanged();
+            }
+        }
         std::unique_lock<std::mutex> lock(membership_mutex_);
         membership_cv_.wait_for(lock, config_.sync_interval,
                                 [this] { return !running_.load(); });
+    }
+    for (size_t i = 0; i < std::size(keys); ++i) {
+        if (subscriptions[i].armed) {
+            (void)EtcdHelper::StopWatchWithPrefix(keys[i], kWatchStopTimeoutMs);
+        }
+    }
+}
+
+bool CvmController::RefreshLeaderInputs() {
+    const auto generation = leader_inputs_generation_.load();
+    const auto now = std::chrono::steady_clock::now();
+    if (generation == applied_leader_inputs_generation_ &&
+        now < next_leader_inputs_refresh_) {
+        return true;
+    }
+    const auto& ns = config_.cluster_namespace;
+    ViewVersionId revision = 0;
+    RebalanceControl control;
+    std::string raw;
+    std::vector<ReshardIntent> intents;
+    std::map<uint32_t, std::string> readiness;
+    const auto control_err = EtcdViewStore::LoadRebalanceControl(
+        ns, control, raw, layout_.fixed_partitions());
+    auto err = control_err;
+    const char* stage = "rebalance_control";
+    if (err == ErrorCode::OK || err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        stage = "reshard_intents";
+        err = EtcdViewStore::LoadAllReshardIntents(ns, intents, revision,
+                                                   layout_.fixed_partitions());
+    }
+    if (err == ErrorCode::OK) {
+        stage = "partition_readiness";
+        err = EtcdViewStore::LoadPartitionReadiness(ns, readiness,
+                                                    layout_.fixed_partitions());
+    }
+    if (err != ErrorCode::OK) {
+        LOG_EVERY_N(WARNING, 120)
+            << "event=cvm_control_read_failed namespace=" << ns
+            << " master=" << config_.master_id << " stage=" << stage
+            << " error=" << err;
+        return false;
+    }
+    leader_control_ = std::move(control);
+    leader_control_raw_ = std::move(raw);
+    leader_control_absent_ = control_err == ErrorCode::ETCD_KEY_NOT_EXIST;
+    leader_intents_ = std::move(intents);
+    leader_readiness_ = std::move(readiness);
+    applied_leader_inputs_generation_ = generation;
+    next_leader_inputs_refresh_ = now + config_.sync_interval;
+    return true;
+}
+
+std::string CvmController::GetLeaderId() const {
+    std::lock_guard<std::mutex> lock(leader_mutex_);
+    return leader_id_;
+}
+
+int64_t CvmController::GetMillisSinceLastKeepalive() const {
+    return SteadyNowMs() - last_keepalive_ok_ms_.load();
+}
+
+bool CvmController::IsSelfFenced() const {
+    if (!running_.load()) {
+        return false;
+    }
+    const int64_t ttl_ms = config_.registration_lease_ttl_sec * 1000;
+    const int64_t limit_ms =
+        std::max<int64_t>(ttl_ms - config_.self_fence_margin.count(), 500);
+    return keepalive_lost_.load() || !registration_reconciled_.load() ||
+           GetMillisSinceLastKeepalive() >= limit_ms;
+}
+
+bool CvmController::AllowsCachedWrites() const {
+    return running_.load() &&
+           (!IsSelfFenced() ||
+            (config_.allow_static_writes && etcd_unavailable_.load() &&
+             SteadyNowMs() < static_proof_until_ms_.load() &&
+             GetMillisSinceLastKeepalive() <
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     kStaticWriteBudget)
+                     .count()));
+}
+
+size_t CvmController::ControlQuorum(
+    const std::vector<MasterRegistration>& members) {
+    std::set<std::string> voters;
+    {
+        std::lock_guard<std::mutex> lock(health_mutex_);
+        for (const auto& m : health_topology_) voters.insert(m.master_id);
+    }
+    const auto view = BuildPartitionAssignmentsView();
+    for (const auto& a : view.assigns()) {
+        voters.insert(a.primary_id);
+        voters.insert(a.standby_ids.begin(), a.standby_ids.end());
+    }
+    for (const auto& m : members) voters.insert(m.master_id);
+    return std::max<size_t>(config_.expected_submaster_count, voters.size()) /
+               2 +
+           1;
+}
+
+void CvmController::HealthLoop() {
+    InterMasterRpcClient client(/*control_probe=*/true);
+    const auto key =
+        MasterRegistrationKey(config_.cluster_namespace, config_.master_id);
+    bool static_writes_allowed = false;
+    while (running_.load()) {
+        size_t required = 0;
+        size_t unavailable = 0;
+        bool reachable_etcd = false;
+        const bool etcd_down = GetMillisSinceLastKeepalive() >= 1000 &&
+                               !EtcdHelper::ProbeQuorum(key, 500);
+        const bool was_down = etcd_unavailable_.exchange(etcd_down);
+        if (!etcd_down) {
+            static_proof_until_ms_.store(0);
+        } else {
+            std::vector<MasterRegistration> topology;
+            {
+                std::lock_guard<std::mutex> lock(health_mutex_);
+                topology = health_topology_;
+            }
+            required = std::max<size_t>(2, ControlQuorum(topology));
+            const auto probe_started = SteadyNowMs();
+            unavailable = 1;
+            for (const auto& peer : topology) {
+                if (peer.master_id == config_.master_id ||
+                    peer.address.empty()) {
+                    continue;
+                }
+                const auto result = client.ProbeEtcdOutage(
+                    peer.address, config_.cluster_namespace, peer.master_id);
+                if (result) {
+                    unavailable += *result;
+                    reachable_etcd = reachable_etcd || !*result;
+                }
+                if (!running_.load() || SteadyNowMs() - probe_started >= 1000) {
+                    break;
+                }
+            }
+            const bool proved = HasStaticOutageProof(
+                unavailable, required, reachable_etcd,
+                std::chrono::milliseconds(SteadyNowMs() - probe_started));
+            static_proof_until_ms_.store(proved ? probe_started + 1500 : 0);
+        }
+        const bool allowing_static =
+            etcd_down && IsSelfFenced() && AllowsCachedWrites();
+        if (was_down != etcd_down || static_writes_allowed != allowing_static) {
+            LOG(INFO) << "event=cvm_etcd_health namespace="
+                      << config_.cluster_namespace
+                      << " master=" << config_.master_id
+                      << " etcd_reachable=" << !etcd_down
+                      << " quorum_required=" << required
+                      << " members_without_etcd=" << unavailable
+                      << " peer_can_reach_etcd=" << reachable_etcd
+                      << " static_writes_allowed=" << allowing_static
+                      << " keepalive_age_ms=" << GetMillisSinceLastKeepalive();
+        }
+        static_writes_allowed = allowing_static;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+}
+
+bool CvmController::ReRegister() {
+    EtcdLeaseId new_lease = 0;
+    ErrorCode err = EtcdHelper::GrantLease(config_.registration_lease_ttl_sec,
+                                           new_lease);
+    if (err != ErrorCode::OK) {
+        return false;
+    }
+    MasterRegistration reg;
+    reg.master_id = config_.master_id;
+    reg.address = config_.address;
+    reg.host_id =
+        ClientHostIdentityConfig::FromEnvironment(config_.address).host_id;
+    reg.availability_zone = config_.availability_zone;
+    reg.role = static_cast<int32_t>(current_role_.load());
+    reg.registered_at_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    EtcdRevisionId revision = 0;
+    err = EtcdViewStore::RegisterMaster(config_.cluster_namespace, reg,
+                                        new_lease, &revision);
+    if (err != ErrorCode::OK) {
+        (void)EtcdHelper::RevokeLease(new_lease);
+        return false;
+    }
+    const auto old_lease = lease_id_.exchange(new_lease);
+    if (keepalive_thread_.joinable()) {
+        keepalive_thread_.join();
+    }
+    if (old_lease != 0) {
+        (void)EtcdHelper::RevokeLease(old_lease);
+    }
+    registration_reconciled_.store(false);
+    static_proof_until_ms_.store(0);
+    registration_revision_.store(revision);
+    last_keepalive_ok_ms_.store(0);
+    keepalive_thread_ = std::thread([this]() { KeepaliveLoop(); });
+    if (RefreshPartitionAssignmentsCache()) {
+        ReconcileRole();
+        registration_reconciled_.store(true);
+    }
+    if (delegate_) {
+        delegate_->OnMembershipChanged();
+    }
+    LOG(WARNING) << "CvmController re-registered after lease loss: master_id="
+                 << config_.master_id << ", lease_id=" << lease_id_.load();
+    return true;
+}
+
+bool CvmController::RefreshLeadership(
+    const std::vector<MasterRegistration>& members) {
+    std::string leader;
+    EtcdRevisionId leader_rev = 0;
+    if (!members.empty()) {
+        leader = members.front().master_id;
+        leader_rev = members.front().create_revision;
+    }
+    const bool now_leader = leader == config_.master_id && leader_rev > 0 &&
+                            leader_rev == registration_revision_.load();
+    {
+        std::lock_guard<std::mutex> lock(leader_mutex_);
+        if (leader != leader_id_) {
+            LOG(INFO) << "CvmController leader changed: " << leader_id_
+                      << " -> " << leader << " (term=" << leader_rev
+                      << "), self=" << config_.master_id;
+        }
+        leader_id_ = leader;
+        leader_create_revision_ = leader_rev;
+    }
+    const bool was_leader = is_leader_.exchange(now_leader);
+    if (now_leader && !was_leader) {
+        member_first_seen_.clear();
+        rebalance_inflight_.clear();
+        rebalance_standby_progress_.clear();
+        observed_snapshots_.clear();
+        bootstrap_members_.clear();
+        dead_primary_since_.clear();
+        pending_handoffs_.clear();
+        next_cold_start_warning_.clear();
+        next_assignment_warning_ = {};
+        rebalance_paused_for_coverage_ = false;
+        rebalance_requested_ = true;
+        oplog_fences_initialized_ = false;
+        route_table_checked_ = false;
+        leader_inputs_generation_.fetch_add(1);
+        // On an existing ring, wait for an authoritative image in the new term.
+        leader_ring_refresh_pending_ = HasCachedPartitionLayout();
+        LOG(INFO) << "CvmController became leader: master_id="
+                  << config_.master_id << ", term=" << leader_rev;
+    } else if (!now_leader && was_leader) {
+        HAMetricManager::instance().update_submaster_runtime([](auto& metrics) {
+            metrics.live_standby_copies = 0;
+            metrics.expected_standby_copies = 0;
+            metrics.under_replicated_partitions = 0;
+            metrics.rebalance_paused_for_coverage = false;
+            metrics.assignments = 0;
+            metrics.expected_assignments = 0;
+        });
+        LOG(WARNING) << "CvmController lost leadership: master_id="
+                     << config_.master_id;
+    }
+    return now_leader;
+}
+
+ErrorCode CvmController::PublishRouteTableIfMissing(
+    const std::vector<MasterRegistration>& members) {
+    const auto fence = WriteFence();
+    if (fence.term <= 0) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    const auto& ns = config_.cluster_namespace;
+    RouteTable current;
+    std::string raw;
+    const auto err = EtcdViewStore::LoadRouteTable(ns, current, raw);
+    if (err == ErrorCode::OK) {
+        return current.fixed_partitions() == layout_.fixed_partitions()
+                   ? ErrorCode::OK
+                   : ErrorCode::INVALID_VERSION;
+    }
+    if (err != ErrorCode::ETCD_KEY_NOT_EXIST) return err;
+    PartitionLayout meta;
+    ViewVersionId revision = 0;
+    std::vector<PartitionAssign> assignments;
+    if (EtcdViewStore::LoadClusterMeta(ns, meta, revision) != ErrorCode::OK ||
+        meta != layout_ ||
+        EtcdViewStore::LoadAllPartitionAssigns(ns, assignments, revision,
+                                               layout_.fixed_partitions()) !=
+            ErrorCode::OK ||
+        assignments.size() != layout_.assignment_count()) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    auto next = BuildRouteTable(assignments, members, layout_);
+    next.version = 1;
+    return EtcdViewStore::PublishRouteTable(
+        ns, next, {}, true, MasterRegistrationKey(ns, fence.master_id),
+        fence.term);
+}
+
+void CvmController::NotifyRebalanceControlChanged() {
+    {
+        std::lock_guard<std::mutex> lock(leader_cv_mutex_);
+        leader_wake_ = true;
+    }
+    leader_cv_.notify_all();
+}
+
+RebalancePreview CvmController::GetRebalancePreview() {
+    const auto fence = WriteFence();
+    if (fence.term <= 0 || IsSelfFenced()) {
+        return {"not_ready_as_leader", {}};
+    }
+    std::lock_guard<std::mutex> lock(rebalance_preview_mutex_);
+    if (etcd_unavailable_.load() || rebalance_preview_term_ != fence.term ||
+        rebalance_preview_generation_ != leader_inputs_generation_.load()) {
+        return {};
+    }
+    return rebalance_preview_;
+}
+
+void CvmController::SetRebalancePreview(EtcdRevisionId term, const char* status,
+                                        std::optional<RebalanceMove> move) {
+    if (config_.http_port == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(rebalance_preview_mutex_);
+    rebalance_preview_ = {status, std::move(move)};
+    rebalance_preview_term_ = term;
+    rebalance_preview_generation_ = applied_leader_inputs_generation_;
+}
+
+void CvmController::TryRebalance(
+    const std::vector<MasterRegistration>& members) {
+    const auto fence = WriteFence();
+    const auto view = BuildPartitionAssignmentsView();
+    if (fence.term <= 0 || members.empty()) {
+        return;
+    }
+    if (!view.active()) {
+        SetRebalancePreview(fence.term, "assignments_incomplete");
+        return;
+    }
+    const auto& ns = config_.cluster_namespace;
+    const auto& control = leader_control_;
+    const auto& intents = leader_intents_;
+    const auto now = std::chrono::steady_clock::now();
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const auto failure_cutoff_ms =
+        now_ms - std::chrono::duration_cast<std::chrono::milliseconds>(
+                     kRebalanceFailureWindow)
+                     .count();
+    const auto recent_failure = [failure_cutoff_ms](int64_t timestamp_ms) {
+        return timestamp_ms > 0 && timestamp_ms > failure_cutoff_ms;
+    };
+    std::set<std::pair<std::string, EtcdRevisionId>> live;
+    std::map<std::string, std::string> live_hosts;
+    for (const auto& m : members) {
+        const auto identity = std::make_pair(m.master_id, m.create_revision);
+        live.insert(identity);
+        live_hosts.emplace(m.master_id, m.host_id.empty()
+                                            ? HostOfAddress(m.address)
+                                            : m.host_id);
+        if (member_first_seen_.try_emplace(identity, now).second) {
+            rebalance_requested_ = true;
+        }
+    }
+    std::erase_if(member_first_seen_,
+                  [&](const auto& item) { return !live.count(item.first); });
+
+    std::set<uint32_t> inflight;
+    std::set<std::string> receiving;
+    std::map<uint32_t, std::string> planned_targets;
+    bool recovering = false;
+    for (const auto& assignment : view.assigns()) {
+        // Takeover stages the new owner without a migration target. Only
+        // planned moves reserve the rebalance budget and a receiver slot.
+        if (!assignment.migrating_to_id.empty()) {
+            inflight.insert(assignment.partition_id);
+            receiving.insert(assignment.migrating_to_id);
+            planned_targets.emplace(assignment.partition_id,
+                                    assignment.migrating_to_id);
+        } else if (assignment.state ==
+                   static_cast<int32_t>(PartitionState::kMigrating)) {
+            recovering = true;
+        }
+    }
+    const auto find_assignment = [&](uint32_t id) -> const PartitionAssign* {
+        const auto& assignments = view.assigns();
+        const auto it =
+            std::lower_bound(assignments.begin(), assignments.end(), id,
+                             [](const auto& assignment, uint32_t value) {
+                                 return assignment.partition_id < value;
+                             });
+        return it != assignments.end() && it->partition_id == id ? &*it
+                                                                  : nullptr;
+    };
+    for (const auto& intent : intents) {
+        inflight.insert(intent.partition_id);
+        receiving.insert(intent.target_primary_id);
+        planned_targets.insert_or_assign(intent.partition_id,
+                                         intent.target_primary_id);
+        const auto since =
+            rebalance_inflight_.try_emplace(intent.partition_id, now).first;
+        const auto* assignment = find_assignment(intent.partition_id);
+        if (!assignment) {
+            continue;
+        }
+        const auto& current = *assignment;
+        if (current.primary_id == intent.target_primary_id &&
+            current.migrating_to_id == current.primary_id &&
+            (!IsMemberAlive(members, intent.source_primary_id) ||
+             now - since->second > kRebalanceInflightTimeout)) {
+            PartitionAssign adoption;
+            if (EtcdViewStore::CASSwitchPartitionOwner(
+                    ns, current, current.primary_id, PartitionState::kMigrating,
+                    std::string{}, adoption, nullptr, fence,
+                    intent.source_primary_id, true) == ErrorCode::OK) {
+                LOG(WARNING) << "Recovering interrupted post-cutover migration "
+                             << "from the partition OpLog, partition_id="
+                             << current.partition_id;
+            }
+            continue;
+        }
+        if (current.primary_id != intent.source_primary_id) {
+            continue;
+        }
+        const bool failed = !IsMemberAlive(members, intent.target_primary_id) ||
+                            now - since->second > kRebalanceInflightTimeout;
+        if (failed) {
+            auto failures = current.migration_failures_ms;
+            std::erase_if(failures, [&](int64_t timestamp_ms) {
+                return !recent_failure(timestamp_ms);
+            });
+            failures.push_back(now_ms);
+            std::sort(failures.begin(), failures.end());
+            if (failures.size() > kRebalanceMaxFailures) {
+                failures.erase(failures.begin(),
+                               failures.end() - kRebalanceMaxFailures);
+            }
+            PartitionAssign rollback;
+            if (EtcdViewStore::CASSwitchPartitionOwner(
+                    ns, current, current.primary_id, PartitionState::kStable,
+                    {}, rollback, nullptr, fence, {}, true, nullptr,
+                    &failures) == ErrorCode::OK) {
+                leader_inputs_generation_.fetch_add(1);
+                rebalance_requested_ = true;
+                LOG(WARNING)
+                    << "Partition migration rolled back partition_id="
+                    << intent.partition_id
+                    << ", failures=" << failures.size() << ", auto_pinned="
+                    << (failures.size() >= kRebalanceMaxFailures);
+            }
+        } else if (current.state ==
+                   static_cast<int32_t>(PartitionState::kStable)) {
+            PartitionAssign updated;
+            auto backups = current.standby_ids;
+            const auto& target = intent.target_primary_id;
+            if (current.migrating_to_id != target) {
+                if (std::find(backups.begin(), backups.end(), target) ==
+                    backups.end()) {
+                    backups.push_back(target);
+                }
+                (void)EtcdViewStore::CASSwitchPartitionOwner(
+                    ns, current, current.primary_id, PartitionState::kStable,
+                    target, updated, &backups, fence);
+            } else if ((!config_.enable_partition_oplog ||
+                        StandbyNearDurable(ns, current, target,
+                                           config_.standby_max_lag_batches)) &&
+                       ReceiverMountReady(ns, current.primary_id, target)) {
+                (void)EtcdViewStore::CASSwitchPartitionOwner(
+                    ns, current, current.primary_id, PartitionState::kMigrating,
+                    target, updated, nullptr, fence);
+            }
+        }
+    }
+    std::erase_if(rebalance_inflight_, [&](const auto& item) {
+        return !inflight.count(item.first);
+    });
+    const bool forced = control.request_seq != last_rebalance_request_seq_;
+    last_rebalance_request_seq_ = control.request_seq;
+    rebalance_requested_ = rebalance_requested_ || forced;
+
+    RebalanceControl next = control;
+    std::erase_if(next.manual_queue, [&](const auto& request) {
+        if (inflight.size() >= config_.rebalance_max_inflight ||
+            receiving.count(request.target_id)) {
+            return false;
+        }
+        if (inflight.count(request.partition_id)) {
+            return std::any_of(
+                intents.begin(), intents.end(), [&](const auto& intent) {
+                    return intent.partition_id == request.partition_id &&
+                           intent.target_primary_id == request.target_id;
+                });
+        }
+        std::string detail;
+        const auto* assignment = find_assignment(request.partition_id);
+        if (assignment &&
+            assignment->state ==
+                static_cast<int32_t>(PartitionState::kMigrating)) {
+            return false;
+        }
+        const auto err = assignment
+                             ? StartPartitionMigration(*assignment, members,
+                                                       request.target_id,
+                                                       request.force, detail)
+                             : ErrorCode::ETCD_KEY_NOT_EXIST;
+        if (err == ErrorCode::OK &&
+            detail != "target already owns this partition") {
+            inflight.insert(request.partition_id);
+            receiving.insert(request.target_id);
+            planned_targets.insert_or_assign(request.partition_id,
+                                             request.target_id);
+        }
+        if (err == ErrorCode::INVALID_PARAMS ||
+            err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+            LOG(WARNING) << "Cannot execute queued migration partition_id="
+                         << request.partition_id
+                         << " target=" << request.target_id
+                         << " detail=" << detail;
+            return true;
+        }
+        return err == ErrorCode::OK;
+    });
+    if (next.manual_queue.size() != control.manual_queue.size()) {
+        (void)EtcdViewStore::CASRebalanceControl(
+            ns, next, leader_control_raw_, leader_control_absent_, &fence);
+        leader_inputs_generation_.fetch_add(1);
+    }
+
+    size_t live_standbys = 0;
+    size_t expected_standbys = 0;
+    size_t under_replicated = 0;
+    if (config_.standby_copies > 0 && StandbyMutualPairingEnabled()) {
+        expected_standbys = static_cast<size_t>(layout_.assignment_count()) *
+                            config_.standby_copies;
+        std::vector<std::string_view> hosts;
+        hosts.reserve(config_.standby_copies);
+        for (const auto& assignment : view.assigns()) {
+            hosts.clear();
+            const auto primary = live_hosts.find(assignment.primary_id);
+            for (const auto& id : assignment.standby_ids) {
+                const auto standby = live_hosts.find(id);
+                if (standby != live_hosts.end() &&
+                    id != assignment.primary_id &&
+                    (primary == live_hosts.end() ||
+                     standby->second != primary->second) &&
+                    std::find(hosts.begin(), hosts.end(), standby->second) ==
+                        hosts.end()) {
+                    hosts.emplace_back(standby->second);
+                    if (hosts.size() == config_.standby_copies) {
+                        break;
+                    }
+                }
+            }
+            live_standbys += hosts.size();
+            under_replicated += hosts.size() < config_.standby_copies;
+        }
+    }
+    const bool low_coverage = live_standbys * 2 < expected_standbys;
+    HAMetricManager::instance().update_submaster_runtime([&](auto& metrics) {
+        metrics.live_standby_copies = live_standbys;
+        metrics.expected_standby_copies = expected_standbys;
+        metrics.under_replicated_partitions = under_replicated;
+        metrics.rebalance_paused_for_coverage = low_coverage;
+    });
+    if (low_coverage != rebalance_paused_for_coverage_) {
+        LOG(WARNING) << "Automatic rebalance standby coverage "
+                     << (low_coverage ? "below threshold" : "restored")
+                     << ", live=" << live_standbys
+                     << ", expected=" << expected_standbys;
+        rebalance_paused_for_coverage_ = low_coverage;
+        rebalance_requested_ = true;
+    }
+
+    const char* blocked = nullptr;
+    if (control.paused) {
+        blocked = "paused";
+    } else if (view.assigns().size() != layout_.assignment_count()) {
+        blocked = "assignments_incomplete";
+    } else if (low_coverage) {
+        blocked = "insufficient_standby_coverage";
+    } else if (inflight.size() >= config_.rebalance_max_inflight) {
+        blocked = "migration_budget_full";
+    }
+    if (blocked) {
+        SetRebalancePreview(fence.term, blocked);
+        return;
+    }
+    if (!rebalance_requested_ && config_.http_port == 0) {
+        return;
+    }
+    RebalanceInput input;
+    input.assigns = view.assigns();
+    input.members = members;
+    input.pinned_partitions = inflight;
+    input.planned_targets = std::move(planned_targets);
+    input.host_of = std::move(live_hosts);
+    if (layout_.fixed_partitions()) {
+        if (now >= next_rebalance_progress_refresh_) {
+            rebalance_standby_progress_.clear();
+            next_rebalance_progress_refresh_ = now + config_.sync_interval;
+        }
+        input.standby_near_durable = [&](uint32_t id, const std::string& sid) {
+            auto [progress, inserted] =
+                rebalance_standby_progress_.try_emplace(
+                    std::make_pair(id, sid), false);
+            if (inserted) {
+                const auto* assignment = find_assignment(id);
+                progress->second = assignment && StandbyNearDurable(
+                    ns, *assignment, sid, config_.standby_max_lag_batches);
+            }
+            return progress->second;
+        };
+    }
+    for (const auto& p : control.pinned)
+        input.pinned_partitions.insert(p.partition_id);
+    bool awaiting_failure_expiry = false;
+    for (const auto& assignment : input.assigns) {
+        const auto& failures = assignment.migration_failures_ms;
+        if (std::count_if(failures.begin(), failures.end(), recent_failure) >=
+            kRebalanceMaxFailures) {
+            input.pinned_partitions.insert(assignment.partition_id);
+            awaiting_failure_expiry = true;
+        }
+    }
+    bool awaiting_member = false;
+    for (const auto& m : members) {
+        if (now - member_first_seen_.at({m.master_id, m.create_revision}) >=
+            config_.rebalance_join_stable) {
+            input.stable_members.insert(m.master_id);
+            if (!receiving.count(m.master_id)) {
+                input.eligible_receivers.insert(m.master_id);
+            }
+        } else {
+            awaiting_member = true;
+        }
+    }
+    if (input.eligible_receivers.empty()) {
+        SetRebalancePreview(fence.term, "no_eligible_receiver");
+        return;
+    }
+    const auto move = layout_.fixed_partitions()
+                          ? PlanPartitionRebalanceStep(input)
+                          : PlanLegacyRebalanceStep(input);
+    SetRebalancePreview(fence.term, move ? "eligible" : "no_eligible_move",
+                        move);
+    if (!rebalance_requested_) {
+        return;
+    }
+    if (!move) {
+        rebalance_requested_ = awaiting_member || !inflight.empty() ||
+                               recovering || awaiting_failure_expiry;
+        if (!rebalance_requested_) {
+            std::map<std::string, size_t> owners;
+            for (const auto& id : input.stable_members) {
+                owners.emplace(id, 0);
+            }
+            for (const auto& assignment : input.assigns) {
+                if (auto it = owners.find(assignment.primary_id);
+                    it != owners.end()) {
+                    ++it->second;
+                }
+            }
+            const auto counts = std::minmax_element(
+                owners.begin(), owners.end(), [](const auto& a, const auto& b) {
+                    return a.second < b.second;
+                });
+            if (!owners.empty() &&
+                counts.second->second - counts.first->second > 1) {
+                LOG(WARNING) << "Partition rebalance has no eligible move"
+                             << ", least_loaded=" << counts.first->first
+                             << ", least_partitions=" << counts.first->second
+                             << ", most_loaded=" << counts.second->first
+                             << ", most_partitions=" << counts.second->second;
+            }
+        }
+        return;
+    }
+    std::string detail;
+    const auto* assignment = find_assignment(move->partition_id);
+    if (!assignment) {
+        return;
+    }
+    const auto err = StartPartitionMigration(*assignment, members,
+                                             move->receiver_id, false, detail);
+    if (err != ErrorCode::OK) {
+        LOG(WARNING) << "Cannot start rebalance partition_id="
+                     << move->partition_id
+                     << " detail=" << detail;
+    }
+}
+
+ErrorCode CvmController::StartPartitionMigration(
+    const PartitionAssign& assign,
+    const std::vector<MasterRegistration>& members,
+    const std::string& target_id, bool force, std::string& detail) {
+    detail.clear();
+    if (target_id.empty() || assign.mod_revision <= 0) {
+        detail = "missing target or assignment revision";
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (assign.primary_id == target_id) {
+        detail = "target already owns this partition";
+        return ErrorCode::OK;
+    }
+    if (static_cast<PartitionState>(assign.state) ==
+        PartitionState::kMigrating) {
+        if (assign.migrating_to_id == target_id) {
+            detail = "migration in progress";
+            return ErrorCode::OK;
+        }
+        detail = "another migration in progress on this partition";
+        return ErrorCode::ETCD_TRANSACTION_FAIL;
+    }
+    if (!IsMemberAlive(members, target_id)) {
+        detail = "target not a live master";
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (!IsMemberAlive(members, assign.primary_id)) {
+        detail = "source primary not alive (handled by recovery paths)";
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (!force) {
+        std::map<std::string, std::string> address_by_master;
+        for (const auto& m : members) {
+            address_by_master.emplace(
+                m.master_id,
+                m.host_id.empty() ? HostOfAddress(m.address) : m.host_id);
+        }
+        for (const auto& sid : assign.standby_ids) {
+            if (sid != target_id &&
+                SamePrimaryHost(sid, target_id, address_by_master)) {
+                detail = "target shares host with a standby of this partition";
+                return ErrorCode::INVALID_PARAMS;
+            }
+        }
+    }
+
+    const ReshardIntent intent{assign.partition_id, assign.primary_id,
+                               target_id};
+    const auto fence = WriteFence();
+    const auto err = EtcdViewStore::CreateReshardIntent(
+        config_.cluster_namespace, intent, fence, assign.mod_revision);
+    if (err == ErrorCode::OK) {
+        LOG(INFO) << "event=partition_migration_intent partition_id="
+                  << assign.partition_id << " from=" << assign.primary_id
+                  << " to=" << target_id
+                  << " namespace=" << config_.cluster_namespace
+                  << " epoch=" << assign.epoch
+                  << " assignment_rev=" << assign.mod_revision
+                  << " leader_term=" << fence.term;
+        leader_inputs_generation_.fetch_add(1);
+        detail = "migration queued";
+    } else {
+        detail = "could not persist migration intent";
+    }
+    return err;
+}
+
+void CvmController::ScheduleSnapshots(
+    const std::vector<MasterRegistration>& members) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    if (now < next_snapshot_scan_) {
+        return;
+    }
+    next_snapshot_scan_ = now + seconds(5);
+    const auto fence = WriteFence();
+    if (fence.term <= 0) {
+        return;
+    }
+    const auto& ns = config_.cluster_namespace;
+    const auto wall_ms =
+        duration_cast<milliseconds>(system_clock::now().time_since_epoch())
+            .count();
+    const auto interval =
+        seconds(std::max<uint64_t>(1, config_.snapshot_interval_seconds));
+    if (layout_.fixed_partitions() && now >= next_etcd_alarm_probe_) {
+        next_etcd_alarm_probe_ = now + seconds(30);
+        bool pressure_observed = false;
+        if (const auto quota = config_.etcd_backend_quota_bytes; quota > 0) {
+            const auto bytes = EtcdHelper::MaxBackendBytes(500);
+            if (bytes) {
+                const auto threshold = quota - quota / 5;
+                const bool near_quota = *bytes >= threshold;
+                if (near_quota && !etcd_near_quota_) {
+                    LOG(WARNING) << "event=cvm_etcd_near_quota namespace=" << ns
+                                 << " backend_bytes=" << *bytes
+                                 << " quota_bytes=" << quota
+                                 << " leader_term=" << fence.term;
+                }
+                etcd_near_quota_ = near_quota;
+                pressure_observed = near_quota;
+            }
+        }
+        const auto alarm = EtcdHelper::HasNoSpaceAlarm(500);
+        if (alarm) {
+            if (*alarm && !etcd_no_space_) {
+                LOG(ERROR) << "event=cvm_etcd_no_space namespace=" << ns
+                           << " leader_term=" << fence.term
+                           << " snapshots_enabled=" << config_.enable_snapshots;
+            }
+            etcd_no_space_ = *alarm;
+            pressure_observed = pressure_observed || *alarm;
+        }
+        if (pressure_observed) {
+            if (now >= snapshot_pressure_until_) {
+                snapshot_pressure_started_ms_ = wall_ms;
+            }
+            // Retain pending work after the alarm clears. etcd can reject
+            // snapshot job writes while its hard alarm is active.
+            snapshot_pressure_until_ = now + std::max(interval, seconds(60));
+        }
+    }
+    const bool pressure = now < snapshot_pressure_until_;
+    const auto view = BuildPartitionAssignmentsView();
+    std::vector<std::pair<PartitionSnapshotJob, std::string>> jobs;
+    if (config_.enable_snapshots &&
+        EtcdViewStore::LoadPartitionSnapshotJobs(
+            ns, jobs, layout_.fixed_partitions()) != ErrorCode::OK) {
+        return;
+    }
+    std::map<uint32_t, PartitionSnapshotTrigger> triggers;
+    if (config_.enable_snapshots && layout_.fixed_partitions() &&
+        EtcdViewStore::LoadPartitionSnapshotTriggers(ns, triggers) !=
+            ErrorCode::OK) {
+        LOG_EVERY_N(WARNING, 12)
+            << "event=partition_snapshot_triggers_unavailable namespace=" << ns;
+    }
+    const auto replay_gap = [&](const PartitionAssign& assignment,
+                                const std::string& master_id) -> ViewVersionId {
+        const auto trigger = triggers.find(assignment.partition_id);
+        if (trigger == triggers.end()) return 0;
+        const auto entry = trigger->second.gaps.find(master_id);
+        return entry != trigger->second.gaps.end() &&
+                       IsCurrentReplayGap(assignment, entry->second.owner_epoch)
+                   ? entry->second.revision
+                   : 0;
+    };
+    std::set<uint32_t> inflight;
+    std::set<std::string> executors;
+    for (const auto& [job, raw] : jobs) {
+        PartitionAssign assignment;
+        const bool valid =
+            GetCachedPartitionAssign(job.partition_id, assignment) &&
+            assignment.epoch == job.owner_epoch &&
+            job.leader_term == fence.term &&
+            IsMemberAlive(members, job.executor_id) &&
+            replay_gap(assignment, job.executor_id) == 0;
+        std::string latest_raw;
+        EtcdRevisionId revision = 0;
+        const auto source = PartitionOpLogSourceId(job.partition_id);
+        const auto key = ha::BuildBatchOpLogSnapshotLatestKey(ns, source);
+        if (valid) {
+            (void)EtcdHelper::Get(key.data(), key.size(), latest_raw, revision);
+        }
+        const auto latest = ha::DecodeBatchOpLogSnapshotDescriptor(latest_raw);
+        const bool complete = latest &&
+                              latest->producer_view_version ==
+                                  static_cast<ViewVersionId>(job.owner_epoch) &&
+                              latest->created_at_ms >= job.created_at_ms;
+        const bool expired = wall_ms - job.created_at_ms >
+                             duration_cast<milliseconds>(minutes(10)).count();
+        if ((!valid || complete || expired || job.failed) &&
+            EtcdViewStore::UpdatePartitionSnapshotJob(ns, job, fence, &raw) ==
+                ErrorCode::OK) {
+            const auto retry = now + (job.failed ? seconds(60) : seconds(30));
+            next_snapshot_check_[job.partition_id] = retry;
+            if (job.failed || (expired && !complete)) {
+                snapshot_retry_at_[job.partition_id] = retry;
+            }
+            if (valid && expired && !complete && !job.failed) {
+                LOG(ERROR) << "Partition snapshot job expired, partition_id="
+                           << job.partition_id
+                           << ", executor=" << job.executor_id;
+                HAMetricManager::instance().update_submaster_runtime(
+                    [](auto& metrics) { ++metrics.snapshot_jobs_expired; });
+            }
+            continue;
+        }
+        inflight.insert(job.partition_id);
+        executors.insert(job.executor_id);
+    }
+
+    for (const auto& assignment : view.assigns()) {
+        const bool stable = assignment.state ==
+                            static_cast<int32_t>(PartitionState::kStable);
+        if (!stable && (!assignment.migrating_to_id.empty() ||
+                        replay_gap(assignment, assignment.primary_id) == 0)) {
+            continue;
+        }
+        std::vector<std::string> standbys;
+        for (const auto& id : assignment.standby_ids) {
+            if (IsMemberAlive(members, id)) {
+                standbys.push_back(id);
+            }
+        }
+        const auto initial =
+            now + seconds((static_cast<uint64_t>(assignment.partition_id) *
+                           2654435761u) %
+                          interval.count());
+        auto [due, first] =
+            next_snapshot_check_.try_emplace(assignment.partition_id, initial);
+        if (standbys.empty()) {
+            no_backup_since_.try_emplace(assignment.partition_id, now);
+        } else {
+            no_backup_since_.erase(assignment.partition_id);
+            no_backup_alerted_.erase(assignment.partition_id);
+        }
+        const auto id = assignment.partition_id;
+        const auto trigger = triggers.find(id);
+        const auto byte_batch = trigger == triggers.end()
+                                    ? 0
+                                    : trigger->second.byte_threshold_batch;
+        const auto gap_of = [&](const std::string& reporter) {
+            return replay_gap(assignment, reporter);
+        };
+        auto gap_revision = gap_of(assignment.primary_id);
+        for (const auto& sid : standbys) {
+            gap_revision = std::max(gap_revision, gap_of(sid));
+        }
+        auto& observed = observed_snapshots_[id];
+        const bool urgent = byte_batch > observed.batch ||
+                            gap_revision > observed.revision ||
+                            (pressure && observed.created_at_ms <
+                                             snapshot_pressure_started_ms_);
+        const auto retry = snapshot_retry_at_.find(id);
+        const bool periodic_check = now >= due->second;
+        if (inflight.count(id) ||
+            (retry != snapshot_retry_at_.end() && now < retry->second) ||
+            (!periodic_check &&
+             (!urgent || !config_.enable_snapshots ||
+              inflight.size() >= config_.snapshot_max_inflight))) {
+            continue;
+        }
+        if (retry != snapshot_retry_at_.end()) snapshot_retry_at_.erase(retry);
+        if (periodic_check) due->second = now + std::min(interval, seconds(30));
+        const auto source = PartitionOpLogSourceId(assignment.partition_id);
+        const auto key = ha::BuildBatchOpLogSnapshotLatestKey(ns, source);
+        std::string raw;
+        EtcdRevisionId revision = 0;
+        EtcdRevisionId latest_mod = 0;
+        const auto load =
+            config_.enable_snapshots
+                ? EtcdHelper::GetRevisioned(key, false, raw, latest_mod, revision)
+                : ErrorCode::ETCD_KEY_NOT_EXIST;
+        if (load != ErrorCode::OK && load != ErrorCode::ETCD_KEY_NOT_EXIST) {
+            continue;
+        }
+        const auto latest = ha::DecodeBatchOpLogSnapshotDescriptor(raw);
+        observed = latest ? ObservedSnapshot{latest->last_included_batch_id,
+                                              latest_mod, latest->created_at_ms}
+                          : ObservedSnapshot{};
+        if (standbys.empty() && !latest &&
+            now - no_backup_since_.at(assignment.partition_id) >= interval &&
+            no_backup_alerted_.insert(assignment.partition_id).second) {
+            LOG(ERROR) << "P1 partition has no live standby or snapshot: "
+                          "partition_id="
+                       << assignment.partition_id
+                       << ", owner=" << assignment.primary_id;
+        }
+        if (!config_.enable_snapshots ||
+            inflight.size() >= config_.snapshot_max_inflight) {
+            continue;
+        }
+        const bool gap_needs_snapshot = gap_revision > observed.revision;
+        const bool byte_threshold = byte_batch > observed.batch;
+        const bool space_pressure =
+            pressure && observed.created_at_ms < snapshot_pressure_started_ms_;
+        if (!periodic_check && !gap_needs_snapshot && !byte_threshold &&
+            !space_pressure) {
+            continue;
+        }
+        std::erase_if(standbys, [&](const auto& sid) { return gap_of(sid) > 0; });
+        if (standbys.empty() && gap_of(assignment.primary_id) == 0 &&
+            IsMemberAlive(members, assignment.primary_id)) {
+            standbys.push_back(assignment.primary_id);
+        }
+        const auto executor =
+            std::find_if(standbys.begin(), standbys.end(),
+                         [&](const auto& id) { return !executors.count(id); });
+        if (executor == standbys.end()) {
+            if (standbys.empty() && gap_needs_snapshot) {
+                LOG_EVERY_N(WARNING, 120)
+                    << "event=partition_snapshot_deferred reason=no_replay_baseline"
+                    << " partition_id=" << id << " epoch=" << assignment.epoch;
+            }
+            continue;
+        }
+        raw.clear();
+        const auto durable_key = BuildDurablePrefixKey(ns, source);
+        if (EtcdHelper::Get(durable_key.data(), durable_key.size(), raw,
+                            revision) != ErrorCode::OK) {
+            continue;
+        }
+        DurablePrefix prefix;
+        if (!DecodeDurablePrefix(raw, &prefix) || prefix.batch_id == 0) {
+            continue;
+        }
+        if (latest &&
+            latest->producer_view_version ==
+                static_cast<ViewVersionId>(assignment.epoch) &&
+            (prefix.batch_id <= latest->last_included_batch_id ||
+             (!gap_needs_snapshot && !byte_threshold && !space_pressure &&
+              prefix.batch_id - latest->last_included_batch_id < 1024 &&
+              wall_ms - latest->created_at_ms <
+                  duration_cast<milliseconds>(interval).count()))) {
+            continue;
+        }
+        const PartitionSnapshotJob job{
+            assignment.partition_id, assignment.epoch, *executor, wall_ms,
+            fence.master_id,         fence.term};
+        if (EtcdViewStore::UpdatePartitionSnapshotJob(ns, job, fence) ==
+            ErrorCode::OK) {
+            inflight.insert(job.partition_id);
+            executors.insert(job.executor_id);
+            VLOG(1) << "event=partition_snapshot_scheduled namespace=" << ns
+                    << " partition_id=" << job.partition_id
+                    << " executor=" << job.executor_id
+                    << " oplog_gap=" << gap_needs_snapshot
+                    << " byte_threshold=" << byte_threshold
+                    << " etcd_space_pressure=" << space_pressure;
+        }
+    }
+}
+
+void CvmController::PruneLoop() {
+    using Clock = std::chrono::steady_clock;
+    using Work = std::pair<Clock::time_point, uint32_t>;
+    constexpr auto kChunkInterval = std::chrono::milliseconds(200);
+    constexpr auto kIdleInterval = std::chrono::seconds(60);
+    constexpr uint64_t kBatchesPerChunk = 10;
+    const auto& ns = config_.cluster_namespace;
+    std::array<uint64_t, kPartitionCount> backlog_by_partition{};
+    uint64_t backlog = 0;
+    EtcdRevisionId backlog_term = 0;
+    const auto publish_backlog = [&] {
+        HAMetricManager::instance().update_submaster_runtime(
+            [&](auto& metrics) { metrics.prune_backlog_batches = backlog; });
+    };
+    const auto observe_backlog = [&](uint32_t partition_id, uint64_t batches) {
+        auto& previous = backlog_by_partition[partition_id];
+        backlog -= previous;
+        backlog += batches;
+        previous = batches;
+        publish_backlog();
+    };
+
+    const auto prune = [&](uint32_t partition_id, const CvmWriteFence& fence) {
+        const auto source = PartitionOpLogSourceId(partition_id);
+        const auto floor_key =
+            ha::BuildBatchOpLogSnapshotCompactionFloorKey(ns, source);
+        std::string raw_floor;
+        ViewVersionId revision = 0;
+        const auto floor_read = EtcdHelper::Get(
+            floor_key.data(), floor_key.size(), raw_floor, revision);
+        if (floor_read == ErrorCode::ETCD_KEY_NOT_EXIST) {
+            observe_backlog(partition_id, 0);
+        }
+        if (floor_read != ErrorCode::OK) {
+            return false;
+        }
+        uint64_t floor = 0;
+        const auto floor_end = raw_floor.data() + raw_floor.size();
+        const auto parsed = std::from_chars(raw_floor.data(), floor_end, floor);
+        if (parsed.ec != std::errc{} || parsed.ptr != floor_end) {
+            return false;
+        }
+        if (floor == 0) {
+            observe_backlog(partition_id, 0);
+            return false;
+        }
+        auto prefix = BuildBatchRecordKey(ns, 0, source);
+        const auto width = FormatOpLogBatchId(0).size();
+        if (prefix.size() <= width) {
+            return false;
+        }
+        prefix.resize(prefix.size() - width);
+        std::string first;
+        const auto first_read = EtcdHelper::GetFirstKeyWithPrefix(
+            prefix.data(), prefix.size(), first);
+        if (first_read == ErrorCode::ETCD_KEY_NOT_EXIST) {
+            observe_backlog(partition_id, 0);
+        }
+        if (first_read != ErrorCode::OK || !first.starts_with(prefix) ||
+            first.size() != prefix.size() + width) {
+            return false;
+        }
+        uint64_t batch = 0;
+        const auto first_end = first.data() + first.size();
+        const auto first_batch =
+            std::from_chars(first.data() + prefix.size(), first_end, batch);
+        if (first_batch.ec != std::errc{} || first_batch.ptr != first_end ||
+            batch == 0) {
+            return false;
+        }
+        const auto [batches, count] =
+            PlanPartitionPruneChunk(batch, floor, kBatchesPerChunk);
+        if (count == 0) {
+            observe_backlog(partition_id, 0);
+            return false;
+        }
+        std::vector<std::string> keys;
+        keys.reserve(count);
+        for (uint64_t offset = 0; offset < count; ++offset) {
+            keys.push_back(BuildBatchRecordKey(ns, batch + offset, source));
+        }
+        using Compare = EtcdHelper::TxnCompareKind;
+        const auto result = EtcdHelper::TxnCompareAndPut(
+            {{MasterRegistrationKey(ns, fence.master_id),
+              Compare::kCreateRevisionEquals,
+              {},
+              fence.term},
+             {floor_key, Compare::kValueEquals, raw_floor}},
+            {}, keys);
+        const bool committed = result == ErrorCode::OK;
+        observe_backlog(partition_id, committed ? batches - count : batches);
+        if (!committed) {
+            LOG_EVERY_N(WARNING, 100)
+                << "event=partition_prune_deferred namespace=" << ns
+                << " partition_id=" << partition_id << " floor=" << floor
+                << " first_batch=" << batch << " count=" << count
+                << " leader_term=" << fence.term << " error=" << result;
+        }
+        return committed && count < batches;
+    };
+
+    std::priority_queue<Work, std::vector<Work>, std::greater<Work>> pending;
+    const auto now = Clock::now();
+    for (uint32_t partition_id = 0; partition_id < kPartitionCount;
+         ++partition_id) {
+        pending.emplace(now, partition_id);
+    }
+    while (running_.load()) {
+        const auto fence = WriteFence();
+        const auto term = IsSelfFenced() ? 0 : fence.term;
+        if (backlog_term != term) {
+            backlog_term = term;
+            backlog_by_partition.fill(0);
+            backlog = 0;
+            publish_backlog();
+        }
+        if (term > 0 && !etcd_unavailable_.load() &&
+            pending.top().first <= Clock::now()) {
+            const auto partition_id = pending.top().second;
+            pending.pop();
+            const bool more = prune(partition_id, fence);
+            pending.emplace(
+                Clock::now() + (more ? kChunkInterval : kIdleInterval),
+                partition_id);
+        }
+        std::unique_lock<std::mutex> lock(prune_mutex_);
+        prune_cv_.wait_for(lock, kChunkInterval,
+                           [this] { return !running_.load(); });
+    }
+    backlog = 0;
+    publish_backlog();
+}
+
+void CvmController::LeaderTick(
+    const std::vector<MasterRegistration>& members) {
+    if (!RefreshLeadership(members) || IsSelfFenced() ||
+        etcd_unavailable_.load()) {
+        return;
+    }
+    // A minority can retain an etcd lease while other submasters have a
+    // bounded static-write window. Wait for that window to close before
+    // accepting new assignments from a minority.
+    if (config_.allow_static_writes && HasCachedPartitionAssigns() &&
+        members.size() < ControlQuorum(members)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (minority_since_ == std::chrono::steady_clock::time_point{}) {
+            minority_since_ = now;
+        }
+        if (now - minority_since_ <
+            kStaticWriteBudget + std::chrono::seconds(1)) {
+            return;
+        }
+    } else {
+        minority_since_ = {};
+    }
+    if (leader_ring_refresh_pending_) {
+        if (!RefreshPartitionAssignmentsCache()) {
+            return;
+        }
+        leader_ring_refresh_pending_ = false;
+        ReconcileRole();
+    }
+    if (!RefreshLeaderInputs()) {
+        return;
+    }
+    if (ReconcileAssignments(members)) {
+        leader_inputs_generation_.fetch_add(1);
+        // Resolve the new migration budget before the next scheduling tick.
+        leader_ring_refresh_pending_ = true;
+        return;
+    }
+    if (leader_ring_refresh_pending_) {
+        return;
+    }
+    if (!route_table_checked_ &&
+        PublishRouteTableIfMissing(members) == ErrorCode::OK) {
+        route_table_checked_ = true;
+    }
+    TryRebalance(members);
+    ScheduleSnapshots(members);
+}
+
+void CvmController::LeaderLoop() {
+    const auto handle =
+        "cvm-election:" + config_.cluster_namespace + ":" + config_.master_id;
+    while (running_.load()) {
+        std::vector<MasterRegistration> members;
+        ViewVersionId revision = 0;
+        if (LoadOrderedMembers(members, &revision)) {
+            {
+                std::lock_guard<std::mutex> lock(health_mutex_);
+                if (members.size() >= health_topology_.size()) {
+                    health_topology_ = members;
+                }
+            }
+            const auto self = std::find_if(
+                members.begin(), members.end(), [&](const auto& m) {
+                    return m.master_id == config_.master_id &&
+                           m.create_revision == registration_revision_.load();
+                });
+            if (self != members.end() && !registration_reconciled_.load() &&
+                RefreshPartitionAssignmentsCache()) {
+                ReconcileRole();
+                registration_reconciled_.store(true);
+            }
+            if (self == members.end()) {
+                keepalive_lost_.store(true);
+                is_leader_.store(false);
+                if (!IsMemberAlive(members, config_.master_id)) {
+                    (void)ReRegister();
+                }
+            } else if (self == members.begin()) {
+                if (GetMillisSinceLastKeepalive() < 1000) {
+                    keepalive_lost_.store(false);
+                }
+                LeaderTick(members);
+            } else {
+                if (GetMillisSinceLastKeepalive() < 1000) {
+                    keepalive_lost_.store(false);
+                }
+                RefreshLeadership(members);
+                WatchState state;
+                const auto predecessor = MasterRegistrationKey(
+                    config_.cluster_namespace, std::prev(self)->master_id);
+                const auto on_event = [](void* context, const char*, size_t,
+                                         const char*, size_t, int type,
+                                         int64_t) {
+                    if (type == 1 || type == 2 || type == 3) {
+                        auto& state = *static_cast<WatchState*>(context);
+                        std::lock_guard<std::mutex> lock(state.mutex);
+                        state.dirty = true;
+                        state.cv.notify_all();
+                    }
+                };
+                if (EtcdHelper::WatchKeyFromRevision(
+                        predecessor, handle, revision + 1, &state, on_event) ==
+                    ErrorCode::OK) {
+                    {
+                        std::unique_lock<std::mutex> lock(state.mutex);
+                        while (running_.load() && !state.dirty &&
+                               !IsSelfFenced()) {
+                            state.cv.wait_for(lock, kLeaderProbeInterval);
+                        }
+                    }
+                    (void)EtcdHelper::StopWatchWithPrefix(
+                        handle, kWatchStopTimeoutMs);
+                }
+            }
+        } else if (IsSelfFenced()) {
+            is_leader_.store(false);
+        }
+        std::unique_lock<std::mutex> lock(leader_cv_mutex_);
+        leader_cv_.wait_for(lock, kLeaderProbeInterval,
+                            [this] { return leader_wake_ || !running_.load(); });
+        leader_wake_ = false;
     }
 }
 

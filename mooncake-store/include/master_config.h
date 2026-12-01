@@ -160,7 +160,11 @@ struct MasterConfig {
     // 集群中允许同时 serving 的 submaster 上限（CVM 名额协调，先到先得）。
     // 默认 1 保持单主行为；>1 时多 submaster 均分 slot，超出 k 名自动降级为
     // standby。
-    uint32_t submaster_count = 1;
+    uint32_t expected_submaster_count = 0;
+    uint32_t submaster_standby_copies = 1;
+    uint32_t submaster_standby_max_lag_batches = 8;
+    uint64_t submaster_etcd_backend_quota_bytes = 2ULL * 1024 * 1024 * 1024;
+    std::string ha_mode{"single_master"};
     // CVM external HTTP API (CvmHttpServer) bind config. Port 0 keeps the
     // HTTP server disabled.
     uint16_t cvm_http_port = 0;
@@ -330,8 +334,12 @@ class MasterServiceSupervisorConfig {
     uint32_t batch_oplog_retry_timeout_sec = 180;
     std::string local_hostname = "0.0.0.0:50051";
     std::string cluster_id = DEFAULT_CLUSTER_ID;
-    // 集群中允许同时 serving 的 submaster 上限（CVM 名额协调，先到先得）。
-    uint32_t submaster_count = 1;
+    // Configured membership floor for the CVM quorum.
+    uint32_t expected_submaster_count = 0;
+    uint32_t submaster_standby_copies = 1;
+    uint32_t submaster_standby_max_lag_batches = 8;
+    uint64_t submaster_etcd_backend_quota_bytes = 2ULL * 1024 * 1024 * 1024;
+    std::string ha_mode{"single_master"};
     // CVM external HTTP API (CvmHttpServer) bind config. Port 0 keeps the
     // HTTP server disabled.
     uint16_t cvm_http_port = 0;
@@ -535,7 +543,13 @@ class MasterServiceSupervisorConfig {
         batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec;
         local_hostname = rpc_address + ":" + std::to_string(rpc_port);
         cluster_id = config.cluster_id;
-        submaster_count = config.submaster_count;
+        expected_submaster_count = config.expected_submaster_count;
+        submaster_standby_copies = config.submaster_standby_copies;
+        submaster_standby_max_lag_batches =
+            config.submaster_standby_max_lag_batches;
+        submaster_etcd_backend_quota_bytes =
+            config.submaster_etcd_backend_quota_bytes;
+        ha_mode = config.ha_mode;
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;
         cvm_segment_default_medium = config.cvm_segment_default_medium;
@@ -749,9 +763,9 @@ class WrappedMasterServiceConfig {
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
-    // Stable identifier of this master instance, used as the SlotOwner
+    // Stable identifier of this master instance, used as the PartitionOwner
     // primary_master_id for the KV partition view. Empty disables the
-    // SlotOwnerHeartbeat. In HA mode this is the local_hostname.
+    // PartitionOwnerHeartbeat. In HA mode this is the local_hostname.
     std::string master_id;
     // CVM external HTTP API (CvmHttpServer) bind config. Port 0 keeps the
     // HTTP server disabled; set a non-zero port to expose /segment_view and
@@ -761,7 +775,7 @@ class WrappedMasterServiceConfig {
     // 集群中允许同时 serving 的 submaster 上限（CVM 名额协调，先到先得）。
     // 默认 1 保持单主行为；>1 时多 submaster 均分 slot，超出 k 名自动降级为
     // standby。
-    uint32_t submaster_count = 1;
+    std::string ha_mode{"single_master"};
     // 资源事实（Store 注册时上报到 SegmentDescriptor，供 vsegment 自动发现
     // 使用，不应由用户在配额文件中手写）：
     //   cvm_segment_default_medium —— 本集群 segment 的物理介质标识，与
@@ -883,7 +897,7 @@ class WrappedMasterServiceConfig {
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
         cluster_id = config.cluster_id;
-        submaster_count = config.submaster_count;
+        ha_mode = config.ha_mode;
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;
         cvm_segment_default_medium = config.cvm_segment_default_medium;
@@ -1028,7 +1042,7 @@ class WrappedMasterServiceConfig {
         oplog_batch_max_entries = config.oplog_batch_max_entries;
         cluster_id = config.cluster_id;
         master_id = config.local_hostname;
-        submaster_count = config.submaster_count;
+        ha_mode = config.ha_mode;
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;
         cvm_segment_default_medium = config.cvm_segment_default_medium;
@@ -1505,9 +1519,9 @@ class MasterServiceConfig {
     uint64_t restore_repair_durable_timeout_ms =
         DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
-    // Stable identifier of this master instance, used as the SlotOwner
+    // Stable identifier of this master instance, used as the PartitionOwner
     // primary_master_id for the KV partition view. Empty disables the
-    // SlotOwnerHeartbeat. In HA mode this is the local_hostname.
+    // PartitionOwnerHeartbeat. In HA mode this is the local_hostname.
     std::string master_id;
     // CVM external HTTP API (CvmHttpServer) bind config. Port 0 keeps the
     // HTTP server disabled; set a non-zero port to expose /segment_view and
@@ -1517,7 +1531,7 @@ class MasterServiceConfig {
     // 集群中允许同时 serving 的 submaster 上限（CVM 名额协调，先到先得）。
     // 默认 1 保持单主行为；>1 时多 submaster 均分 slot，超出 k 名自动降级为
     // standby。
-    uint32_t submaster_count = 1;
+    std::string ha_mode{"single_master"};
     // 资源事实（Store 注册时上报到 SegmentDescriptor，供 vsegment 自动发现
     // 使用，不应由用户在配额文件中手写）：
     //   cvm_segment_default_medium —— 本集群 segment 的物理介质标识，与
@@ -1636,7 +1650,7 @@ class MasterServiceConfig {
         master_id = config.master_id;
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;
-        submaster_count = config.submaster_count;
+        ha_mode = config.ha_mode;
         cvm_segment_default_medium = config.cvm_segment_default_medium;
         cvm_segments_vsegment_exclusive =
             config.cvm_segments_vsegment_exclusive;

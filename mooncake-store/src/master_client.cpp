@@ -30,9 +30,10 @@
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
 #include "etcd_helper.h"
+#include "cvm/cvm_keys.h"
 #include "cvm/etcd_view_store.h"
-#include "cvm/slot_hash.h"
-#include "partition/kv_hash_map.h"
+#include "cvm/ha_policy.h"
+#include "cvm/legacy_partition_layout.h"
 #include "master_metric_manager.h"
 #include "version.h"
 
@@ -53,13 +54,14 @@ namespace mooncake {
 
 namespace {
 
-std::optional<uint16_t> ParsePartitionSlot(const std::string& partition_id) {
+std::optional<uint16_t> ParsePartitionId(const std::string& partition_id,
+                                         uint16_t count) {
     uint32_t value = 0;
     const char* begin = partition_id.data();
     const char* end = begin + partition_id.size();
     const auto [ptr, error] = std::from_chars(begin, end, value);
     if (partition_id.empty() || error != std::errc{} || ptr != end ||
-        value >= cvm::SlotCount()) {
+        value >= count || partition_id != std::to_string(value)) {
         return std::nullopt;
     }
     return static_cast<uint16_t>(value);
@@ -868,6 +870,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         pt_rpc.emplace(rpc_stat_key, SpDiag::PerfLevel::MODULE);
         pt_rpc->Start();
     }
+    const auto route_revision = RouteRevision();
     auto result = invoke_rpc<ServiceMethod, ReturnType>(args...);
     if (pt_rpc) {
         pt_rpc->End(result ? 0 : -1);
@@ -879,7 +882,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
                 .count();
     }
 
-    if (!result && (result.error() == ErrorCode::SLOT_NOT_OWNED ||
+    if (!result && (result.error() == ErrorCode::PARTITION_NOT_OWNED ||
                     result.error() == ErrorCode::STALE_ROUTE)) {
         // 环已变化（成员增删）或分区路由 epoch 过期（owner 推导两模型
         // 切换的瞬态 / vsegment manager 尚未随心跳安装）：都是路由态过期，
@@ -911,7 +914,8 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
                                    SpDiag::PerfLevel::KEY_MODULE);
         pt_retry.Start();
         const auto t_refresh = std::chrono::steady_clock::now();
-        const bool refresh_ok = RefreshSubmasterRouting() == ErrorCode::OK;
+        const bool refresh_ok =
+            RefreshSubmasterRouting(route_revision) == ErrorCode::OK;
         if (timing) {
             timing->route_refresh_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -939,7 +943,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
             return retry_result;
         }
         pt_retry.End(-1);
-    } else if (!result && result.error() == ErrorCode::SLOT_MIGRATING) {
+    } else if (!result && result.error() == ErrorCode::PARTITION_MIGRATING) {
         // owner 已 expected 但元数据尚未 import/replay 完成：环不变，退避
         // （有界）后原地重试，等待元数据就绪。
         // 迁移窗口期退避总时长（含 sleep + 重试 RPC），DEBUG 级：
@@ -955,7 +959,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
             if (timing) {
                 ++timing->backoff_count;
             }
-            if (!attempt || attempt.error() != ErrorCode::SLOT_MIGRATING) {
+            if (attempt || attempt.error() != ErrorCode::PARTITION_MIGRATING) {
                 if (timing) {
                     timing->backoff_us =
                         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -994,7 +998,7 @@ void MasterClient::RetryBatchOnStaleRoute(
     //     轻量退避一轮后与上类共用同一次重发（单 key 路径的 3 次退避在
     //     batch 聚合下收敛为 1 次，秒级导入完成即成功，未完成靠上层重试）；
     //   - UNAVAILABLE_IN_CURRENT_STATUS：首轮空分组占位（无 owner，可能
-    //     为 rank 空缺瞬态）→ 刷新后重分组可修复；服务端若真返回同码，
+    //     为 partition 空缺瞬态）→ 刷新后重分组可修复；服务端若真返回同码，
     //     重发后仍失败保持终态，语义不变。
     if (keys.size() != results.size()) {
         return;  // 规模不匹配属调用方缺陷：保持首轮结果，不重试
@@ -1006,11 +1010,11 @@ void MasterClient::RetryBatchOnStaleRoute(
         if (!results[i]) {
             const ErrorCode err = results[i].error();
             if (err == ErrorCode::STALE_ROUTE ||
-                err == ErrorCode::SLOT_NOT_OWNED ||
+                err == ErrorCode::PARTITION_NOT_OWNED ||
                 err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
                 failed_keys.push_back(keys[i]);
                 orig_indices.push_back(i);
-            } else if (err == ErrorCode::SLOT_MIGRATING) {
+            } else if (err == ErrorCode::PARTITION_MIGRATING) {
                 has_migrating = true;
                 failed_keys.push_back(keys[i]);
                 orig_indices.push_back(i);
@@ -1055,7 +1059,7 @@ void MasterClient::RetryBatchOnStaleRoute(
     SpDiag::PerfPoint pt_retry(PerfKey::CVM_ROUTE_STALE_RETRY,
                                SpDiag::PerfLevel::KEY_MODULE);
     pt_retry.Start();
-    if (RefreshSubmasterRouting() != ErrorCode::OK) {
+    if (RefreshSubmasterRouting(RouteRevision()) != ErrorCode::OK) {
         // 刷新失败（etcd 瞬态）：保持首轮错误；后台 5s 路由刷新线程兜底。
         pt_retry.End(-1);
         return;
@@ -1064,7 +1068,7 @@ void MasterClient::RetryBatchOnStaleRoute(
     bool all_ok = true;
     for (auto& [submaster, local_indices] : groups) {
         if (submaster.empty()) {
-            // 刷新后仍无 owner（rank 空缺/整段迁移中）：保持原终态错误。
+            // 刷新后仍无 owner（partition 空缺/整段迁移中）：保持原终态错误。
             all_ok = false;
             continue;
         }
@@ -1241,37 +1245,133 @@ ErrorCode MasterClient::LoadRoutingFromEtcd(
         return err;
     }
 
-    err = partition_router_.LoadFromEtcdSnapshot(cluster_namespace);
-    if (err != ErrorCode::OK) {
-        LOG(WARNING) << "Failed to load partition routing snapshot from etcd "
-                     << "(namespace=" << cluster_namespace << "): " << err;
-        return err;
-    }
     {
         std::lock_guard<std::mutex> lock(routing_config_mutex_);
-        routing_cluster_namespace_ = cluster_namespace;
+        if (routing_cluster_namespace_ != cluster_namespace) {
+            partition_router_.Clear();
+            route_revision_ = 0;
+            routing_cluster_namespace_ = cluster_namespace;
+        }
     }
-    LOG(INFO) << "Loaded partition routing from etcd: namespace="
-              << cluster_namespace << " entries=" << partition_router_.Size();
-    return ErrorCode::OK;
+    EtcdRevisionId read_revision = 0;
+    return ReloadRouteTable(true, read_revision);
 }
 
-ErrorCode MasterClient::RefreshSubmasterRouting() {
-    std::string cluster_namespace;
-    {
-        std::lock_guard<std::mutex> lock(routing_config_mutex_);
-        cluster_namespace = routing_cluster_namespace_;
+std::string MasterClient::RoutingNamespace() const {
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    return routing_cluster_namespace_;
+}
+
+EtcdRevisionId MasterClient::RouteRevision() const {
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    return route_revision_;
+}
+
+ErrorCode MasterClient::ApplyRouteTable(std::string_view value,
+                                        EtcdRevisionId revision) {
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    if (!cvm::ShouldAcceptRouteRevision(route_revision_, revision)) {
+        return ErrorCode::OK;
     }
-    if (cluster_namespace.empty()) {
+    cvm::RouteTable table;
+    const auto err = cvm::EtcdViewStore::DeserializeRouteTable(
+        std::string(value), table, cvm::LegacySubmasterLayoutEnabled());
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    const bool legacy = partition_router_.UsesLegacyLayout();
+    if ((route_revision_ != 0 || legacy) &&
+        legacy == table.fixed_partitions()) {
+        return ErrorCode::INVALID_VERSION;
+    }
+    if (!table.fixed_partitions() && !legacy) {
+        cvm::PartitionLayout layout;
+        ViewVersionId layout_revision = 0;
+        const auto load = cvm::EtcdViewStore::LoadClusterMeta(
+            routing_cluster_namespace_, layout, layout_revision);
+        if (load != ErrorCode::OK) return load;
+        if (layout.fixed_partitions() ||
+            layout.assignment_count() != table.partition_count ||
+            layout.legacy_hash_partition_count !=
+                table.legacy_hash_partition_count) {
+            return ErrorCode::INVALID_VERSION;
+        }
+    }
+    const auto install = partition_router_.LoadRouteTable(table);
+    if (install == ErrorCode::OK) {
+        route_revision_ = revision;
+        routing_changed_.notify_all();
+    }
+    return install;
+}
+
+ErrorCode MasterClient::ReloadRouteTable(bool serializable,
+                                         EtcdRevisionId& read_revision) {
+    const auto ns = RoutingNamespace();
+    if (ns.empty()) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
-    return partition_router_.LoadFromEtcdSnapshot(cluster_namespace);
+    struct RouteRead {
+        std::mutex mutex;
+        std::chrono::steady_clock::time_point next_read;
+        EtcdRevisionId mod_revision{0};
+        EtcdRevisionId read_revision{0};
+        ErrorCode error{ErrorCode::ETCD_OPERATION_ERROR};
+        std::string value;
+    };
+    static std::mutex reads_mutex;
+    static std::map<std::string, std::shared_ptr<RouteRead>> reads;
+    std::shared_ptr<RouteRead> read;
+    {
+        std::lock_guard<std::mutex> lock(reads_mutex);
+        auto& entry = reads[ns];
+        if (!entry) {
+            entry = std::make_shared<RouteRead>();
+        }
+        read = entry;
+    }
+    std::lock_guard<std::mutex> lock(read->mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= read->next_read) {
+        read->next_read = now + std::chrono::seconds(10);
+        read->error = EtcdHelper::GetRevisioned(
+            cvm::RouteTableKey(ns), serializable, read->value,
+            read->mod_revision, read->read_revision);
+    }
+    read_revision = read->read_revision;
+    if (read->error == ErrorCode::OK) {
+        return ApplyRouteTable(read->value, read->mod_revision);
+    }
+    if (read->error == ErrorCode::ETCD_KEY_NOT_EXIST &&
+        cvm::LegacySubmasterLayoutEnabled()) {
+        std::lock_guard<std::mutex> config_lock(routing_config_mutex_);
+        if (route_revision_ == 0 && routing_cluster_namespace_ == ns) {
+            return partition_router_.LoadLegacyRouteFallback(ns);
+        }
+    }
+    return read->error;
+}
+
+ErrorCode MasterClient::RefreshSubmasterRouting(EtcdRevisionId previous) {
+    {
+        std::unique_lock<std::mutex> lock(routing_config_mutex_);
+        if (routing_cluster_namespace_.empty()) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        if (routing_changed_.wait_for(
+                lock, std::chrono::milliseconds(200),
+                [&] { return route_revision_ > previous; })) {
+            return ErrorCode::OK;
+        }
+    }
+    EtcdRevisionId read_revision = 0;
+    return ReloadRouteTable(true, read_revision);
 }
 
 std::optional<std::string> MasterClient::ResolveSubmaster(
     const std::string& key) const {
-    const uint16_t slot = partition::KvHashMap::Compute(tenant_id_, key);
-    auto submaster = partition_router_.ResolveSubmaster(slot);
+    uint16_t slot = 0;
+    auto submaster = partition_router_.Route(tenant_id_, key, &slot);
     if (submaster) {
         if (mooncake::logging::ShouldSampleHiFreqLog(
                 mooncake::logging::CurrentTraceId()) &&
@@ -1295,8 +1395,7 @@ std::optional<std::string> MasterClient::ResolveSubmasterFor(
         return std::nullopt;
     }
     const TenantId tenant(tenant_id);
-    return partition_router_.ResolveSubmasterQuiet(
-        partition::KvHashMap::Compute(tenant, key));
+    return partition_router_.Route(tenant, key);
 }
 
 void MasterClient::SwitchToSubmasterByAddress(const std::string& address) {
@@ -1320,8 +1419,8 @@ ErrorCode MasterClient::SwitchToSubmaster(const std::string& tenant_id,
     pt_switch.Start();
 
     const TenantId tenant(tenant_id);
-    const uint16_t slot = partition::KvHashMap::Compute(tenant, key);
-    auto submaster = partition_router_.ResolveSubmaster(slot);
+    uint16_t slot = 0;
+    auto submaster = partition_router_.Route(tenant, key, &slot);
     if (!submaster) {
         LOG(WARNING) << "SwitchToSubmaster miss: tenant=" << tenant_id
                      << " key=" << key << " slot=" << slot
@@ -1351,27 +1450,31 @@ tl::expected<std::string, ErrorCode> MasterClient::ResolveVSegmentSubmaster(
     // also occurs during startup and failed refreshes.
     if (cluster_namespace.empty()) return std::string{};
 
-    if (auto slot = ParsePartitionSlot(partition_id)) {
-        auto target = partition_router_.ResolveSubmaster(*slot);
-        if (!target) {
+    const bool legacy = partition_router_.UsesLegacyLayout();
+    const auto id =
+        ParsePartitionId(partition_id, legacy ? cvm::LegacyPartitionCount()
+                                              : cvm::kPartitionCount);
+    if (!id) {
+        if (!legacy) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        partition::PartitionRoute route;
+        ViewVersionId version = 0;
+        const auto error = cvm::EtcdViewStore::LoadPartitionRoute(
+            cluster_namespace, partition_id, route, version);
+        if (error != ErrorCode::OK) return tl::make_unexpected(error);
+        if (route.partition_id.partition_id != partition_id ||
+            route.owner_submaster_id.empty() ||
+            route.state !=
+                static_cast<int32_t>(partition::PartitionState::kActive)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
-        return *target;
+        return route.owner_submaster_id;
     }
-
-    partition::PartitionRoute route;
-    ViewVersionId version = 0;
-    auto error = cvm::EtcdViewStore::LoadPartitionRoute(
-        cluster_namespace, partition_id, route, version);
-    if (error != ErrorCode::OK) return tl::make_unexpected(error);
-    if (route.partition_id.partition_id != partition_id ||
-        route.owner_submaster_id.empty() ||
-        route.state !=
-            static_cast<int32_t>(partition::PartitionState::kActive)) {
+    const auto target = partition_router_.ResolveSubmaster(*id);
+    if (!target) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    return route.owner_submaster_id;
+    return *target;
 }
 
 std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
@@ -1387,8 +1490,7 @@ std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
     const TenantId tenant(tenant_id);
     bool has_miss = false;
     for (size_t i = 0; i < keys.size(); ++i) {
-        const uint16_t slot = partition::KvHashMap::Compute(tenant, keys[i]);
-        auto submaster = partition_router_.ResolveSubmaster(slot);
+        auto submaster = partition_router_.Route(tenant, keys[i]);
         if (!submaster) has_miss = true;
         groups[submaster.value_or("")].push_back(i);
     }

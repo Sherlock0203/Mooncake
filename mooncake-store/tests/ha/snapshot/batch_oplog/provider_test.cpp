@@ -29,6 +29,7 @@ class EmptyBackend final : public HaKvBackend {
     }
 
     ErrorCode Get(std::string_view key, std::string& value) override {
+        if (key == fail_get_key) return ErrorCode::ETCD_OPERATION_ERROR;
         auto it = values_.find(std::string(key));
         if (it == values_.end()) {
             return ErrorCode::ETCD_KEY_NOT_EXIST;
@@ -65,6 +66,7 @@ class EmptyBackend final : public HaKvBackend {
     }
 
     std::string fail_range_begin;
+    std::string fail_get_key;
 
    private:
     std::map<std::string, std::string> values_;
@@ -201,13 +203,14 @@ TEST_F(BatchOpLogSnapshotProviderTest, EmptyCompleteHistoryIsAValidBaseline) {
     EXPECT_TRUE(registry.GetAllSegments().empty());
 }
 
-TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
+TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorruptOrUnavailable) {
     LocalFileSnapshotObjectStore object_store(root_);
     EmptyBackend backend;
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildDurablePrefixKey("clusterA"),
                           EncodeDurablePrefix({.batch_id = 0, .last_seq = 0})));
 
+    constexpr ViewVersionId kFallbackView = 7;
     const std::string snapshot_id = "0-7";
     const std::string segments_key =
         ha::BuildBatchOpLogSnapshotSegmentsKey("snapshots", snapshot_id);
@@ -219,6 +222,7 @@ TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
         .key = segments_key,
         .stored_size = segments.size(),
         .crc32c = Crc32cValue(segments.data(), segments.size())};
+    manifest.producer_view_version = kFallbackView;
     const std::string manifest_key =
         ha::BuildBatchOpLogSnapshotManifestKey("snapshots", snapshot_id);
     const std::string manifest_bytes =
@@ -231,6 +235,7 @@ TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
     descriptor.manifest_size = manifest_bytes.size();
     descriptor.manifest_crc32c =
         Crc32cValue(manifest_bytes.data(), manifest_bytes.size());
+    descriptor.producer_view_version = kFallbackView;
     const std::string descriptor_bytes =
         ha::EncodeBatchOpLogSnapshotDescriptor(descriptor);
     const std::string descriptor_key =
@@ -252,6 +257,12 @@ TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(0u, result->last_included_seq);
     EXPECT_EQ(0u, metadata.GetKeyCount());
+    EXPECT_EQ(kFallbackView, result->producer_view_version);
+
+    backend.fail_get_key = ha::BuildBatchOpLogSnapshotLatestKey("clusterA");
+    const auto after_timeout = provider.RestoreBaseline(metadata, registry);
+    ASSERT_TRUE(after_timeout.has_value());
+    EXPECT_EQ(kFallbackView, after_timeout->producer_view_version);
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest, ReturnsFinalCursorAfterSuffixReplay) {

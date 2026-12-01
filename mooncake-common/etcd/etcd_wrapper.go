@@ -46,16 +46,38 @@ import (
 	"time"
 	"unsafe"
 
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	rpctypes "go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
 	"google.golang.org/grpc"
 )
 
-// prefixWatchInfo stores cancel function and callback context for a prefix watch
+// watchCallback serializes callback delivery with detaching the C++ context.
+type watchCallback struct {
+	mu      sync.Mutex
+	context unsafe.Pointer
+	fn      unsafe.Pointer
+}
+
+func (cb *watchCallback) invoke(key *C.char, keySize C.size_t, value *C.char, valueSize C.size_t, event C.int, revision C.longlong) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.fn != nil {
+		C.call_watch_cb(cb.fn, cb.context, key, keySize, value, valueSize, event, revision)
+	}
+}
+
+func (cb *watchCallback) detach() {
+	cb.mu.Lock()
+	cb.fn = nil
+	cb.context = nil
+	cb.mu.Unlock()
+}
+
 type prefixWatchInfo struct {
-	cancel          context.CancelFunc
-	callbackContext unsafe.Pointer
+	cancel   context.CancelFunc
+	callback *watchCallback
 	// done is closed when the watch goroutine fully exits (no more callbacks).
 	done chan struct{}
 	// broken means this watch ended because reset/error made it untrustworthy.
@@ -617,6 +639,98 @@ func EtcdStoreGetWrapper(key *C.char, keySize C.int, value **C.char,
 	}
 }
 
+//export EtcdStoreProbeQuorumWrapper
+func EtcdStoreProbeQuorumWrapper(key *C.char, keySize C.int, timeoutMs C.int) int {
+	cli := getStoreClient()
+	if cli == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	_, err := cli.Get(ctx, C.GoStringN(key, keySize))
+	if err != nil {
+		return -1
+	}
+	return 0
+}
+
+//export EtcdStoreNoSpaceAlarmWrapper
+func EtcdStoreNoSpaceAlarmWrapper(timeoutMs C.int) int {
+	cli := getStoreClient()
+	if cli == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	resp, err := cli.AlarmList(ctx)
+	if err != nil {
+		return -1
+	}
+	for _, alarm := range resp.Alarms {
+		if alarm.Alarm == etcdserverpb.AlarmType_NOSPACE {
+			return 1
+		}
+	}
+	return 0
+}
+
+//export EtcdStoreMaxBackendBytesWrapper
+func EtcdStoreMaxBackendBytesWrapper(timeoutMs C.int) int64 {
+	cli := getStoreClient()
+	if cli == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	endpoints := cli.Endpoints()
+	sizes := make(chan int64, len(endpoints))
+	for _, endpoint := range endpoints {
+		go func(endpoint string) {
+			status, err := cli.Status(ctx, endpoint)
+			if err != nil {
+				sizes <- -1
+				return
+			}
+			sizes <- status.DbSize
+		}(endpoint)
+	}
+	maxBytes := int64(-1)
+	for range endpoints {
+		if bytes := <-sizes; bytes > maxBytes {
+			maxBytes = bytes
+		}
+	}
+	return maxBytes
+}
+
+//export EtcdStoreGetRevisionedWrapper
+func EtcdStoreGetRevisionedWrapper(key *C.char, keySize C.int, serializable C.int,
+	value **C.char, valueSize *C.int, modRevision *int64, readRevision *int64) int {
+	cli := getStoreClient()
+	if cli == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var opts []clientv3.OpOption
+	if serializable != 0 {
+		opts = append(opts, clientv3.WithSerializable())
+	}
+	resp, err := cli.Get(ctx, C.GoStringN(key, keySize), opts...)
+	if err != nil {
+		return -1
+	}
+	*readRevision = resp.Header.Revision
+	if len(resp.Kvs) == 0 {
+		return -2
+	}
+	kv := resp.Kvs[0]
+	*value = (*C.char)(C.CBytes(kv.Value))
+	*valueSize = C.int(len(kv.Value))
+	*modRevision = kv.ModRevision
+	return 0
+}
+
 //export EtcdStoreGrantLeaseWrapper
 func EtcdStoreGrantLeaseWrapper(ttl int64, leaseId *int64, errMsg **C.char) int {
 	cli := getStoreClient()
@@ -847,7 +961,7 @@ func cancelAllStorePrefixWatches() {
 // markBroken=false so a normal shutdown does not generate a spurious
 // WATCH_BROKEN. The cgo callback is invoked outside storePrefixWatchMutex
 // to avoid deadlocks from cgo re-entry while holding a Go mutex.
-func notifyStorePrefixWatchBrokenOnce(p string, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, markBroken bool) {
+func notifyStorePrefixWatchBrokenOnce(p string, callback *watchCallback, markBroken bool) {
 	shouldNotify := false
 
 	storePrefixWatchMutex.Lock()
@@ -864,7 +978,7 @@ func notifyStorePrefixWatchBrokenOnce(p string, callbackContext unsafe.Pointer, 
 	storePrefixWatchMutex.Unlock()
 
 	if shouldNotify {
-		C.call_watch_cb(callbackFunc, callbackContext, nil, 0, nil, 0, C.int(2) /*WATCH_BROKEN*/, C.longlong(0))
+		callback.invoke(nil, 0, nil, 0, 2 /*WATCH_BROKEN*/, 0)
 	}
 }
 
@@ -954,6 +1068,21 @@ func hasKeepAliveContext(leaseId int64) bool {
 
 	_, exists := storeKeepAliveCtx[leaseId]
 	return exists
+}
+
+//export EtcdStoreKeepAliveOnceWrapper
+func EtcdStoreKeepAliveOnceWrapper(leaseId int64, timeoutMs C.int) int {
+	cli := getStoreClient()
+	if cli == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	resp, err := cli.KeepAliveOnce(ctx, clientv3.LeaseID(leaseId))
+	if err != nil || resp == nil || resp.TTL <= 0 {
+		return -1
+	}
+	return 0
 }
 
 //export EtcdStoreKeepAliveWrapper
@@ -1231,6 +1360,8 @@ func EtcdStoreTxnCompareAndPutWrapper(compareKeys **C.char, compareKeySizes *C.i
 				cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(k), "=", 0))
 			case 2:
 				cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(k), "=", compareRevisionList[i]))
+			case 3:
+				cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(k), "=", compareRevisionList[i]))
 			default:
 				*errMsg = C.CString("unsupported compare kind")
 				return -1
@@ -1326,6 +1457,15 @@ func EtcdStoreGetWithPrefixWrapper(prefix *C.char, prefixSize C.int, keys **C.ch
 
 //export EtcdStoreGetRangeAsJsonWrapper
 func EtcdStoreGetRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char) int {
+	return etcdStoreGetRangeAsJson(startKey, startKeySize, endKey, endKeySize, limit, outJson, outJsonSize, revisionId, errMsg, false)
+}
+
+//export EtcdStoreGetSerializableRangeAsJsonWrapper
+func EtcdStoreGetSerializableRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char) int {
+	return etcdStoreGetRangeAsJson(startKey, startKeySize, endKey, endKeySize, limit, outJson, outJsonSize, revisionId, errMsg, true)
+}
+
+func etcdStoreGetRangeAsJson(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char, serializable bool) int {
 	cli := getStoreClient()
 	if cli == nil {
 		*errMsg = C.CString("etcd client not initialized")
@@ -1344,6 +1484,9 @@ func EtcdStoreGetRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey
 	if limit > 0 {
 		opts = append(opts, clientv3.WithLimit(int64(limit)))
 	}
+	if serializable {
+		opts = append(opts, clientv3.WithSerializable())
+	}
 	resp, err := cli.Get(ctx, start, opts...)
 	if err != nil {
 		*errMsg = C.CString(err.Error())
@@ -1360,10 +1503,11 @@ func EtcdStoreGetRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey
 		Key            string `json:"key"`
 		Value          string `json:"value"`
 		CreateRevision int64  `json:"create_revision"`
+		ModRevision    int64  `json:"mod_revision"`
 	}
 	kvs := make([]kvPair, 0, len(resp.Kvs))
 	for _, kv := range resp.Kvs {
-		kvs = append(kvs, kvPair{Key: string(kv.Key), Value: string(kv.Value), CreateRevision: kv.CreateRevision})
+		kvs = append(kvs, kvPair{Key: string(kv.Key), Value: string(kv.Value), CreateRevision: kv.CreateRevision, ModRevision: kv.ModRevision})
 	}
 	b, jerr := json.Marshal(kvs)
 	if jerr != nil {
@@ -1452,7 +1596,17 @@ func EtcdStoreDeleteRangeWrapper(startKey *C.char, startKeySize C.int, endKey *C
 }
 
 //export EtcdStoreWatchWithPrefixFromRevisionWrapper
-func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.int, startRevision C.longlong, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
+func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.int, startRevision C.longlong, eventRevision C.int, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
+	p := C.GoStringN(prefix, prefixSize)
+	return watchStoreKey(p, p, startRevision, false, eventRevision != 0, callbackContext, callbackFunc, errMsg)
+}
+
+//export EtcdStoreWatchKeyFromRevisionWrapper
+func EtcdStoreWatchKeyFromRevisionWrapper(key *C.char, keySize C.int, handle *C.char, handleSize C.int, startRevision C.longlong, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
+	return watchStoreKey(C.GoStringN(key, keySize), C.GoStringN(handle, handleSize), startRevision, true, true, callbackContext, callbackFunc, errMsg)
+}
+
+func watchStoreKey(key string, p string, startRevision C.longlong, exact bool, eventRevision bool, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
 	cli := getStoreClient()
 	if cli == nil {
 		*errMsg = C.CString("etcd client not initialized")
@@ -1462,8 +1616,6 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 		*errMsg = C.CString("callback function is nil")
 		return -1
 	}
-	p := C.GoStringN(prefix, prefixSize)
-
 	ctx, cancel := context.WithCancel(context.Background())
 
 	storePrefixWatchMutex.Lock()
@@ -1484,12 +1636,11 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 	// proceeded to read the current view. Buffered (size 1) so the goroutine
 	// never blocks on the send even if the wrapper has already timed out.
 	createdCh := make(chan bool, 1)
+	callback := &watchCallback{context: callbackContext, fn: callbackFunc}
 	storePrefixWatchCtx[p] = prefixWatchInfo{
-		cancel:          cancel,
-		callbackContext: callbackContext,
-		done:            doneCh,
-		broken:          false,
-		brokenNotified:  false,
+		cancel:   cancel,
+		callback: callback,
+		done:     doneCh,
 	}
 	storePrefixWatchMutex.Unlock()
 
@@ -1516,11 +1667,16 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 
 		// WithCreatedNotify makes etcd send an initial response with
 		// Created == true as soon as the watch is registered server-side.
-		opts := []clientv3.OpOption{clientv3.WithPrefix(), clientv3.WithCreatedNotify()}
+		opts := []clientv3.OpOption{clientv3.WithCreatedNotify()}
+		if exact {
+			opts = append(opts, clientv3.WithProgressNotify())
+		} else {
+			opts = append(opts, clientv3.WithPrefix())
+		}
 		if startRevision > 0 {
 			opts = append(opts, clientv3.WithRev(int64(startRevision)))
 		}
-		watchChan := cli.Watch(ctx, p, opts...)
+		watchChan := cli.Watch(ctx, key, opts...)
 
 		for {
 			select {
@@ -1529,11 +1685,11 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 					// Channel closed. Check if context was cancelled.
 					select {
 					case <-ctx.Done():
-						notifyStorePrefixWatchBrokenOnce(p, callbackContext, callbackFunc, false)
+						notifyStorePrefixWatchBrokenOnce(p, callback, false)
 						return
 					default:
 						// Channel closed unexpectedly (not cancelled). Notify C++ watcher to reconnect.
-						notifyStorePrefixWatchBrokenOnce(p, callbackContext, callbackFunc, true)
+						notifyStorePrefixWatchBrokenOnce(p, callback, true)
 						return
 					}
 				}
@@ -1542,14 +1698,18 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 				if watchResp.Created {
 					signalCreated(true)
 				}
+				if exact && watchResp.CompactRevision > 0 {
+					callback.invoke(nil, 0, nil, 0, 3, C.longlong(watchResp.CompactRevision))
+					return
+				}
 				if watchResp.Err() != nil {
 					// Watch error. Check if context was cancelled.
 					select {
 					case <-ctx.Done():
-						notifyStorePrefixWatchBrokenOnce(p, callbackContext, callbackFunc, false)
+						notifyStorePrefixWatchBrokenOnce(p, callback, false)
 						return
 					default:
-						notifyStorePrefixWatchBrokenOnce(p, callbackContext, callbackFunc, true)
+						notifyStorePrefixWatchBrokenOnce(p, callback, true)
 						return
 					}
 				}
@@ -1560,10 +1720,13 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 					respRev = watchResp.Header.Revision
 				}
 
+				if exact && watchResp.IsProgressNotify() {
+					callback.invoke(nil, 0, nil, 0, 4, C.longlong(respRev))
+				}
 				for _, event := range watchResp.Events {
 					select {
 					case <-ctx.Done():
-						notifyStorePrefixWatchBrokenOnce(p, callbackContext, callbackFunc, false)
+						notifyStorePrefixWatchBrokenOnce(p, callback, false)
 						return
 					default:
 					}
@@ -1590,7 +1753,7 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 					modRev := C.longlong(0)
 					if event.Kv != nil {
 						evRev := event.Kv.ModRevision
-						if respRev > evRev {
+						if !eventRevision && respRev > evRev {
 							evRev = respRev
 						}
 						modRev = C.longlong(evRev)
@@ -1598,7 +1761,7 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 						modRev = C.longlong(respRev)
 					}
 
-					C.call_watch_cb(callbackFunc, callbackContext, keyPtr, keySize, valuePtr, valueSize, eventType, modRev)
+					callback.invoke(keyPtr, keySize, valuePtr, valueSize, eventType, modRev)
 
 					C.free(unsafe.Pointer(keyPtr))
 					if valuePtr != nil {
@@ -1606,7 +1769,7 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 					}
 				}
 			case <-ctx.Done():
-				notifyStorePrefixWatchBrokenOnce(p, callbackContext, callbackFunc, false)
+				notifyStorePrefixWatchBrokenOnce(p, callback, false)
 				return
 			}
 		}
@@ -1615,7 +1778,10 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 	// Block until the server confirms the watch is established. Returning OK
 	// then guarantees the watch is live server-side, so a caller that arms the
 	// watch before reading state will not miss an event in between.
-	const watchCreatedTimeout = 5 * time.Second
+	const (
+		watchCreatedTimeout         = 5 * time.Second
+		watchCreateCleanupTimeoutMs = 1000
+	)
 	select {
 	case created := <-createdCh:
 		if !created {
@@ -1630,12 +1796,12 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 		}
 		return 0
 	case <-time.After(watchCreatedTimeout):
-		// The watch was not established within the timeout. Tear down the
-		// goroutine and report failure so the caller can fall back. Wait for
-		// the goroutine to fully exit so the prefix entry is removed and no
-		// callback can be in flight when we return.
+		// The caller may release its callback context on error. Detach it
+		// even if the watch goroutine has yet to finish shutting down.
 		cancel()
-		<-doneCh
+		callback.detach()
+		// Give the goroutine time to release the prefix before the next arm.
+		_ = waitForPrefixWatchStopped(doneCh, watchCreateCleanupTimeoutMs, nil)
 		*errMsg = C.CString("timeout waiting for etcd watch to be created")
 		return -1
 	}
@@ -1663,18 +1829,37 @@ func EtcdStoreWaitWatchWithPrefixStoppedWrapper(prefix *C.char, prefixSize C.int
 	watchInfo, exists := storePrefixWatchCtx[p]
 	storePrefixWatchMutex.Unlock()
 
-	// If there is no watch, it's already stopped (idempotent).
 	if !exists {
 		return 0
 	}
+	return waitForPrefixWatchStopped(watchInfo.done, timeoutMs, errMsg)
+}
 
+//export EtcdStoreStopWatchWithPrefixWrapper
+func EtcdStoreStopWatchWithPrefixWrapper(prefix *C.char, prefixSize C.int, timeoutMs C.int, errMsg **C.char) int {
+	p := C.GoStringN(prefix, prefixSize)
+	storePrefixWatchMutex.Lock()
+	watchInfo, exists := storePrefixWatchCtx[p]
+	storePrefixWatchMutex.Unlock()
+
+	if !exists {
+		return 0
+	}
+	watchInfo.cancel()
+	// Synchronize with a callback already in flight. No callback can use the
+	// C++ context after this point, even if waiting for done times out.
+	watchInfo.callback.detach()
+	return waitForPrefixWatchStopped(watchInfo.done, timeoutMs, errMsg)
+}
+
+func waitForPrefixWatchStopped(done <-chan struct{}, timeoutMs C.int, errMsg **C.char) int {
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 5000 * time.Millisecond
 	}
 
 	select {
-	case <-watchInfo.done:
+	case <-done:
 		return 0
 	case <-time.After(timeout):
 		if errMsg != nil {
