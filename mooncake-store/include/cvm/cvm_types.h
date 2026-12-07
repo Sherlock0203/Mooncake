@@ -94,11 +94,19 @@ struct SegmentDescriptor {
     // 自动发现要求 used_bytes==0，快路径直接按 capacity 切分；false 时
     // 自动发现按 [used_bytes, capacity) 切分。不再强制声明。
     bool vsegment_exclusive{false};
+    // Set by the leader after the Store's registration lease expires.
+    // Older descriptors deserialize as healthy for rolling upgrades.
+    bool isolated{false};
+    // Set only after a live Store registration was observed. Legacy segments
+    // without a Store lease retain the existing local heartbeat behavior.
+    bool store_lease_managed{false};
+    std::string store_instance_id;
 };
 YLT_REFL(SegmentDescriptor, segment_id, segment_name, capacity, te_endpoint,
          protocol, host_id, partitions, medium, io_alignment,
          supports_unaligned_io, failure_domain, used_bytes,
-         vsegment_exclusive);
+         vsegment_exclusive, isolated, store_lease_managed,
+         store_instance_id);
 
 // ---------------------------------------------------------------------------
 // Master registration: liveness + role, persisted under an etcd lease

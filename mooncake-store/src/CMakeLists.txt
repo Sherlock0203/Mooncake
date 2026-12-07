@@ -1137,6 +1137,15 @@ target_link_libraries(
                        SpDiag::spdiag_lib)
 target_link_options(nof_register PRIVATE "LINKER:--as-needed")
 
+if(STORE_USE_ETCD)
+  add_executable(nof_store_daemon nof_store_daemon.cpp)
+  target_link_libraries(
+    nof_store_daemon PRIVATE mooncake_store mooncake_common pthread
+                             asio_shared SpDiag::spdiag_lib)
+  target_link_options(nof_store_daemon PRIVATE "LINKER:--as-needed")
+  install(TARGETS nof_store_daemon DESTINATION bin)
+endif()
+
 add_executable(nof_unregister nof_unregister.cpp)
 target_link_libraries(
   nof_unregister PRIVATE mooncake_store mooncake_common pthread asio_shared

@@ -39,6 +39,14 @@ std::string BuildTeEndpoint(const std::string &traddr, size_t trsvcid,
 
 }  // namespace
 
+std::string BuildNoFTeEndpoint(const std::string &nqn, size_t nsid,
+                               const std::string &traddr, size_t trsvcid,
+                               const std::string &trtype) {
+    std::string normalized;
+    if (!NormalizeTrType(trtype, normalized)) return {};
+    return BuildTeEndpoint(traddr, trsvcid, nqn, normalized, nsid);
+}
+
 NoFRegisterClient::NoFRegisterClient()
     : master_client_(generate_uuid(), nullptr) {}
 
@@ -65,8 +73,8 @@ int NoFRegisterClient::set_register(const std::string &nqn, size_t nsid,
         return OPERATION_FAILED;
     }
 
-    std::string te_endpoint = BuildTeEndpoint(traddr, trsvcid, nqn,
-                                              normalized_trtype, nsid);
+    std::string te_endpoint = BuildNoFTeEndpoint(nqn, nsid, traddr, trsvcid,
+                                                  normalized_trtype);
 
     NoFSegment segment;
     segment.base = base;
@@ -104,8 +112,8 @@ int NoFRegisterClient::set_unregister_by_endpoint(
     }
 
     // Build the te_endpoint string to match registered segments
-    std::string te_endpoint = BuildTeEndpoint(traddr, trsvcid, nqn,
-                                              normalized_trtype, nsid);
+    std::string te_endpoint = BuildNoFTeEndpoint(nqn, nsid, traddr, trsvcid,
+                                                  normalized_trtype);
 
     LOG(INFO) << "Built te_endpoint: " << te_endpoint;
 

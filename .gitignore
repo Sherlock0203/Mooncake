@@ -222,6 +222,8 @@ docs/yin/
 
 # 本地构建目录
 /build-t08/
+/build-codex-st/
+/extern/spdk/
 
 # IDE / 本地助手工具配置
 /.trae/

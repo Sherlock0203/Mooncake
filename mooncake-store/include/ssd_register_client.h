@@ -9,6 +9,12 @@ namespace mooncake {
 #define OPERATION_OK 0
 #define OPERATION_FAILED -1
 
+// Returns the exact endpoint used by NoF registration, or an empty string for
+// an unsupported transport type. An empty trtype uses MC_NOF_TRTYPE / RDMA.
+std::string BuildNoFTeEndpoint(const std::string &nqn, size_t nsid,
+                               const std::string &traddr, size_t trsvcid,
+                               const std::string &trtype);
+
 class NoFRegisterClient {
    public:
     NoFRegisterClient();

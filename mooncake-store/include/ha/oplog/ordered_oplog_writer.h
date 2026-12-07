@@ -25,6 +25,9 @@ struct RejectedOpLogEntry {
 
 struct OrderedOpLogWriterConfig {
     size_t max_entries_per_batch{1024};
+    // Optional approximate upper bound for one persisted batch. A commit
+    // group larger than this bound is rejected rather than split.
+    size_t max_batch_bytes{0};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
     std::function<ErrorCode(OpLogEntry&)> prepare_entry;
