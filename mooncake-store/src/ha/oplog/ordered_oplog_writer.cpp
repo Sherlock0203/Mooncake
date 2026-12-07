@@ -85,17 +85,27 @@ struct OrderedOpLogWriter::Impl {
         if (batch_busy || committed_entries.empty()) {
             return;
         }
-        size_t count =
-            std::min(committed_entries.size(), config.max_entries_per_batch);
-        // Never split a commit group across records: if the cap lands in the
-        // middle of a group, extend the seal to the end of that group. The
-        // cap is a batching efficiency knob; a group's atomicity is not.
-        while (count < committed_entries.size() &&
-               committed_entries[count].group != 0 &&
-               committed_entries[count].group ==
-                   committed_entries[count - 1].group) {
-            ++count;
+        size_t count = 0;
+        size_t bytes = 0;
+        while (count < committed_entries.size()) {
+            size_t end = count + 1;
+            const auto group = committed_entries[count].group;
+            while (group != 0 && end < committed_entries.size() &&
+                   committed_entries[end].group == group) ++end;
+            if (end > config.max_entries_per_batch) break;
+            size_t group_bytes = 0;
+            for (size_t i = count; i < end; ++i) {
+                const auto& entry = committed_entries[i].entry;
+                group_bytes += sizeof(entry) + entry.tenant_id.size() +
+                               entry.object_key.size() + entry.payload.size();
+            }
+            if (config.max_batch_bytes &&
+                group_bytes > config.max_batch_bytes - bytes) break;
+            bytes += group_bytes;
+            count = end;
         }
+        // Admission rejects oversized single entries/groups, so progress is
+        // always possible without splitting an atomic commit group.
         ready_entries.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             ready_entries.push_back(std::move(committed_entries.front()));
@@ -368,6 +378,10 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     }
     const size_t bytes = sizeof(entry) + entry.tenant_id.size() +
                          entry.object_key.size() + entry.payload.size();
+    if (impl_->config.max_batch_bytes &&
+        bytes > impl_->config.max_batch_bytes) {
+        return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    }
     if (const size_t cap = impl_->config.max_buffered_bytes;
         cap && bytes > cap - impl_->buffered_bytes) {
         return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
@@ -441,6 +455,10 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
         }
         bytes += sizeof(entry) + entry.tenant_id.size() +
                  entry.object_key.size() + entry.payload.size();
+    }
+    if (impl_->config.max_batch_bytes &&
+        bytes > impl_->config.max_batch_bytes) {
+        return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
     }
     if (const size_t cap = impl_->config.max_buffered_bytes;
         cap && bytes > cap - impl_->buffered_bytes) {

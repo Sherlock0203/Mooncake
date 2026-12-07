@@ -427,6 +427,34 @@ TEST(CvmControllerHaTest, RouteTableUsesPartitionIdAndValidatesLayout) {
               ErrorCode::SERIALIZE_FAIL);
 }
 
+TEST(CvmControllerHaTest, StoreIsolationDescriptorRoundTripAndLegacyDefault) {
+    cvm::SegmentDescriptor descriptor;
+    descriptor.segment_id = "segment-1";
+    descriptor.te_endpoint = "store:1234";
+    descriptor.isolated = true;
+    descriptor.store_lease_managed = true;
+    descriptor.store_instance_id = "store-incarnation-1";
+    std::string raw;
+    ASSERT_EQ(EtcdViewStore::SerializeSegmentDescriptor(descriptor, raw),
+              ErrorCode::OK);
+    cvm::SegmentDescriptor decoded;
+    ASSERT_EQ(EtcdViewStore::DeserializeSegmentDescriptor(raw, decoded),
+              ErrorCode::OK);
+    EXPECT_TRUE(decoded.isolated);
+    EXPECT_TRUE(decoded.store_lease_managed);
+    EXPECT_EQ(decoded.store_instance_id, descriptor.store_instance_id);
+    EXPECT_EQ(cvm::StoreRegistrationKey("cluster", "store:1234"),
+              "/cvm/cluster/stores/store:1234");
+
+    const std::string legacy =
+        R"({"segment_id":"old","te_endpoint":"old:1234"})";
+    cvm::SegmentDescriptor legacy_decoded;
+    ASSERT_EQ(EtcdViewStore::DeserializeSegmentDescriptor(legacy, legacy_decoded),
+              ErrorCode::OK);
+    EXPECT_FALSE(legacy_decoded.isolated);
+    EXPECT_FALSE(legacy_decoded.store_lease_managed);
+}
+
 TEST(CvmControllerHaTest, MigrationFailureHistoryAssignmentRoundTrip) {
     constexpr auto initial =
         R"({"partition_id":3,"primary_id":"A","standby_ids":["B"],"state":0,"migrating_to_id":"","epoch":1,"recovery_source_id":"","cold_epoch":0})";
@@ -514,6 +542,57 @@ TEST(CvmControllerHaTest, BootstrapElectsEarliestLeaderAndBuildsTopology) {
     EXPECT_GT(standby_count["B"], 0);
     EXPECT_GT(standby_count["C"], 0);
 
+    harness->StopAll();
+}
+
+TEST(CvmControllerHaTest, StoreLeaseExpiryIsolatesAndRenewalRecovers) {
+    const auto reason = GetEtcdSkipReason();
+    if (reason) GTEST_SKIP() << *reason;
+    auto harness = MakeHarness("store_lease_isolation");
+    StartAbc(harness.get());
+    ASSERT_TRUE(harness->AwaitBootstrapped());
+    EtcdLeaseId lease = 0;
+    ASSERT_EQ(EtcdHelper::GrantLease(10, lease), ErrorCode::OK);
+    const std::string endpoint = "store:1234";
+    ASSERT_EQ(EtcdViewStore::RegisterStoreWithLease(
+                  harness->ns, endpoint, "incarnation-1", lease),
+              ErrorCode::OK);
+    cvm::SegmentDescriptor descriptor;
+    descriptor.segment_id = "segment-1";
+    descriptor.segment_name = "segment-1";
+    descriptor.te_endpoint = endpoint;
+    descriptor.store_lease_managed = true;
+    descriptor.store_instance_id = "incarnation-1";
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(harness->ns, descriptor),
+              ErrorCode::OK);
+
+    const auto isolated = [&]() -> std::optional<bool> {
+        std::vector<cvm::SegmentDescriptor> descriptors;
+        ViewVersionId revision = 0;
+        if (EtcdViewStore::LoadAllSegmentDescriptors(
+                harness->ns, descriptors, revision) != ErrorCode::OK)
+            return std::nullopt;
+        if (descriptors.size() != 1) return std::nullopt;
+        return descriptors.front().isolated;
+    };
+    ASSERT_EQ(EtcdHelper::RevokeLease(lease), ErrorCode::OK);
+    ASSERT_TRUE(WaitFor([&] { return isolated() == true; }, 15000,
+                        "Store lease expiry isolates segment"));
+    ASSERT_EQ(EtcdViewStore::SaveSegmentDescriptor(harness->ns, descriptor),
+              ErrorCode::OK);
+    EXPECT_EQ(isolated(), true);
+    auto different_incarnation = descriptor;
+    different_incarnation.store_instance_id = "incarnation-2";
+    EXPECT_EQ(EtcdViewStore::SaveSegmentDescriptor(harness->ns,
+                                                   different_incarnation),
+              ErrorCode::INVALID_VERSION);
+    ASSERT_EQ(EtcdHelper::GrantLease(30, lease), ErrorCode::OK);
+    ASSERT_EQ(EtcdViewStore::RegisterStoreWithLease(
+                  harness->ns, endpoint, "incarnation-1", lease),
+              ErrorCode::OK);
+    ASSERT_TRUE(WaitFor([&] { return isolated() == false; }, 15000,
+                        "Store lease renewal clears isolation"));
+    (void)EtcdHelper::RevokeLease(lease);
     harness->StopAll();
 }
 

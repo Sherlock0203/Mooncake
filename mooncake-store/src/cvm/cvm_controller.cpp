@@ -2894,6 +2894,37 @@ void CvmController::PruneLoop() {
     publish_backlog();
 }
 
+void CvmController::ReconcileStoreLeases() {
+    const auto& ns = config_.cluster_namespace;
+    std::vector<SegmentDescriptor> descriptors;
+    ViewVersionId revision = 0;
+    auto err = EtcdViewStore::LoadAllSegmentDescriptors(ns, descriptors,
+                                                         revision);
+    if (err != ErrorCode::OK) return;
+    std::map<std::string, std::string> active;
+    err = EtcdViewStore::LoadActiveStoreRegistrations(ns, active);
+    if (err != ErrorCode::OK) return;
+    const auto fence = WriteFence();
+    for (const auto& descriptor : descriptors) {
+        if (!running_.load() || IsSelfFenced()) return;
+        if (!descriptor.store_lease_managed) continue;
+        const auto it = active.find(descriptor.te_endpoint);
+        const bool live = it != active.end() &&
+                          it->second == descriptor.store_instance_id;
+        if (descriptor.isolated == !live) continue;
+        const auto result = EtcdViewStore::SetSegmentIsolation(
+            ns, descriptor.segment_id, !live, fence);
+        if (result == ErrorCode::OK) {
+            LOG(WARNING) << "Store segment " << descriptor.segment_id
+                         << (live ? " recovered" : " isolated")
+                         << " after lease reconciliation";
+        } else if (result != ErrorCode::ETCD_TRANSACTION_FAIL) {
+            LOG(WARNING) << "Store isolation update deferred: segment="
+                         << descriptor.segment_id << " error=" << result;
+        }
+    }
+}
+
 void CvmController::LeaderTick(
     const std::vector<MasterRegistration>& members) {
     if (!RefreshLeadership(members) || IsSelfFenced() ||
@@ -2925,6 +2956,11 @@ void CvmController::LeaderTick(
     }
     if (!RefreshLeaderInputs()) {
         return;
+    }
+    if (std::chrono::steady_clock::now() >= next_store_lease_scan_) {
+        ReconcileStoreLeases();
+        next_store_lease_scan_ = std::chrono::steady_clock::now() +
+                                 std::chrono::seconds(5);
     }
     if (ReconcileAssignments(members)) {
         leader_inputs_generation_.fetch_add(1);

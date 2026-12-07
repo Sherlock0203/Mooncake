@@ -46,6 +46,15 @@ class EtcdViewStore {
     static ErrorCode LoadAllSegmentDescriptors(
         const std::string& cluster_namespace,
         std::vector<SegmentDescriptor>& out, ViewVersionId& version);
+    static ErrorCode RegisterStoreWithLease(
+        const std::string& cluster_namespace, const std::string& te_endpoint,
+        const std::string& store_id, EtcdLeaseId lease_id);
+    static ErrorCode LoadActiveStoreRegistrations(
+        const std::string& cluster_namespace,
+        std::map<std::string, std::string>& out);
+    static ErrorCode SetSegmentIsolation(
+        const std::string& cluster_namespace, const std::string& segment_id,
+        bool isolated, const CvmWriteFence& fence);
 
     // ---- Per-master segment mount (snapshot/{id}/segments/{seg}) ----
     static ErrorCode SerializeMountEntry(const MountEntry& entry,

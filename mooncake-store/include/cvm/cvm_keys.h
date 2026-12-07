@@ -93,6 +93,18 @@ inline std::string SegmentNeutralEntityKey(const std::string& cluster_namespace,
     return SegmentNeutralEntityPrefix(cluster_namespace) + segment_id;
 }
 
+// A Store process holds this key under a short lease while its transfer
+// endpoint is serving. The endpoint is kept verbatim, including punctuation.
+inline std::string StoreRegistrationPrefix(
+    const std::string& cluster_namespace) {
+    return CvmNamespaceRoot(cluster_namespace) + "stores/";
+}
+
+inline std::string StoreRegistrationKey(
+    const std::string& cluster_namespace, const std::string& te_endpoint) {
+    return StoreRegistrationPrefix(cluster_namespace) + te_endpoint;
+}
+
 // "/cvm/<namespace>/snapshot/<master_id>/segments/"
 inline std::string SnapshotSegmentsPrefix(
     const std::string& cluster_namespace, const std::string& master_id) {

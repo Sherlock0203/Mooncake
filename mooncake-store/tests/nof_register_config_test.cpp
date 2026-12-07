@@ -1,4 +1,5 @@
 #include "../src/config/nof_register_config.h"
+#include "ssd_register_client.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -106,6 +107,15 @@ TEST_F(NoFRegisterConfigTest, NewConfigsReadCurrentEnvironment) {
     EXPECT_EQ(first.transport_type, "TCP");
     EXPECT_EQ(second.transport_type, "RDMA");
     EXPECT_EQ(third.transport_type, "RDMA");
+}
+
+TEST_F(NoFRegisterConfigTest, StoreLeaseUsesTheMountedEndpoint) {
+    EXPECT_EQ(BuildNoFTeEndpoint("nqn.test", 1, "192.0.2.1", 4420, "rdma"),
+              "traddr:192.0.2.1 trsvcid:4420 subnqn:nqn.test trtype:RDMA "
+              "adrfam:IPv4 ns:1");
+    EXPECT_TRUE(BuildNoFTeEndpoint("nqn.test", 1, "192.0.2.1", 4420,
+                                    "invalid")
+                    .empty());
 }
 
 }  // namespace

@@ -1295,6 +1295,14 @@ MasterService::MasterService(const MasterServiceConfig& config)
     VLOG(1) << "action=start_nof_heartbeat_thread";
 #endif
 
+#ifdef STORE_USE_ETCD
+    if (submaster_ha_ && ha_backend_type_ == "etcd") {
+        store_isolation_running_ = true;
+        store_isolation_thread_ =
+            std::thread(&MasterService::StoreIsolationWatchLoop, this);
+    }
+#endif
+
     // Start task cleanup thread
     task_cleanup_running_ = true;
     task_cleanup_thread_ =
@@ -2217,8 +2225,11 @@ void MasterService::ConstructVSegmentService(
         std::shared_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
         // unordered_set → set：provider 约定返回有序集合（消费侧
         // PartitionQuotaAllocator::Allocate 按值语义持有快照）。
-        return std::set<std::string>(invalid_replica_endpoints_.begin(),
-                                     invalid_replica_endpoints_.end());
+        std::set<std::string> excluded(invalid_replica_endpoints_.begin(),
+                                       invalid_replica_endpoints_.end());
+        excluded.insert(store_isolated_endpoints_.begin(),
+                        store_isolated_endpoints_.end());
+        return excluded;
     });
     vsegment_service_ = std::move(service);
 }
@@ -3974,6 +3985,17 @@ void MasterService::PublishSegmentOwnerForCvm(const Segment& segment) {
         segment.host_id.empty() ? desc.segment_id : segment.host_id;
     desc.used_bytes = used_bytes;
     desc.vsegment_exclusive = cvm_segments_vsegment_exclusive_;
+    if (!desc.te_endpoint.empty()) {
+        const auto store_key =
+            cvm::StoreRegistrationKey(cluster_id_, desc.te_endpoint);
+        std::string store_id;
+        EtcdRevisionId revision = 0;
+        desc.store_lease_managed =
+            EtcdHelper::Get(store_key.data(), store_key.size(), store_id,
+                            revision) == ErrorCode::OK &&
+            !store_id.empty();
+        if (desc.store_lease_managed) desc.store_instance_id = store_id;
+    }
     // vsegment/psegment 术语的注册可见性日志（存量日志不动，仅此新增行）。
     // numa_node 从 medium "cpu:N" 解析（N 为 NUMA 节点号，非核号）；
     // 非 cpu: 前缀（cuda:/ssd:/集群默认值）打印 n/a。
@@ -4759,6 +4781,7 @@ MasterService::~MasterService() {
 #ifdef USE_NOF
     nof_heartbeat_running_ = false;
 #endif
+    store_isolation_running_ = false;
 
     // Wake sleepers so join() doesn't block for long sleep intervals.
     task_cleanup_cv_.notify_all();
@@ -4777,6 +4800,8 @@ MasterService::~MasterService() {
         nof_heartbeat_thread_.join();
     }
 #endif
+    if (store_isolation_thread_.joinable())
+        store_isolation_thread_.join();
     if (task_cleanup_thread_.joinable()) {
         task_cleanup_thread_.join();
     }
@@ -4991,6 +5016,22 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
+    std::string store_id;
+#ifdef STORE_USE_ETCD
+    if (submaster_ha_) {
+        const auto store_key =
+            cvm::StoreRegistrationKey(cluster_id_, segment.te_endpoint);
+        EtcdRevisionId revision = 0;
+        const auto registration = EtcdHelper::Get(
+            store_key.data(), store_key.size(), store_id, revision);
+        if (registration != ErrorCode::OK || store_id.empty()) {
+            LOG(ERROR) << "NoF Store lease missing: " << segment.te_endpoint;
+            return tl::make_unexpected(
+                registration == ErrorCode::OK ? ErrorCode::INVALID_PARAMS
+                                              : registration);
+        }
+    }
+#endif
     ScopedNoFSegmentAccess nof_segment_access =
         nof_segment_manager_.getNoFSegmentAccess();
 
@@ -5005,6 +5046,30 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
     } else if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
+#ifdef STORE_USE_ETCD
+    if (submaster_ha_) {
+        cvm::SegmentDescriptor descriptor;
+        descriptor.segment_id = UuidToString(segment.id);
+        descriptor.segment_name = segment.name;
+        descriptor.te_endpoint = segment.te_endpoint;
+        descriptor.capacity = segment.size;
+        descriptor.medium = "NVMe";
+        descriptor.store_lease_managed = true;
+        descriptor.store_instance_id = store_id;
+        const auto published = cvm::EtcdViewStore::SaveSegmentDescriptor(
+            cluster_id_, descriptor);
+        if (published != ErrorCode::OK) {
+            LOG(ERROR) << "NoF Store descriptor publication failed: "
+                       << published;
+            size_t discarded_capacity = 0;
+            (void)nof_segment_access.PrepareUnmountSegment(
+                segment.id, discarded_capacity);
+            (void)nof_segment_access.CommitUnmountSegment(
+                segment.id, client_id, discarded_capacity);
+            return tl::make_unexpected(published);
+        }
+    }
+#endif
     return {};
 #endif
 }
@@ -6956,6 +7021,11 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
         nof_heartbeat_states_.erase(segment_id);
     }
+#ifdef STORE_USE_ETCD
+    if (submaster_ha_)
+        (void)cvm::EtcdViewStore::DeleteSegmentDescriptor(
+            cluster_id_, UuidToString(segment_id));
+#endif
     return {};
 #endif
 }
@@ -8787,11 +8857,13 @@ bool MasterService::IsAwaitingRemount(const Replica& replica) const {
     // reports and mounts also write it without master_state_mutex_, so the
     // read takes the set's own lock.
     std::shared_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
-    if (invalid_replica_endpoints_.empty()) {
+    if (invalid_replica_endpoints_.empty() &&
+        store_isolated_endpoints_.empty()) {
         return false;
     }
     const auto endpoint = replica.transport_endpoint();
-    return endpoint && invalid_replica_endpoints_.contains(*endpoint);
+    return endpoint && (invalid_replica_endpoints_.contains(*endpoint) ||
+                        store_isolated_endpoints_.contains(*endpoint));
 }
 
 bool MasterService::TryGetReadableReplicaDescriptor(
@@ -9292,6 +9364,8 @@ auto MasterService::AllocateReplicas(const std::string& key,
         std::shared_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
         excluded_invalid_segments.insert(invalid_replica_endpoints_.begin(),
                                          invalid_replica_endpoints_.end());
+        excluded_invalid_segments.insert(store_isolated_endpoints_.begin(),
+                                         store_isolated_endpoints_.end());
     }
 
     ErrorCode replica_allocation_error = ErrorCode::NO_AVAILABLE_HANDLE;
@@ -13208,6 +13282,33 @@ auto MasterService::ReportInvalidReplicaEndpoints(
     -> tl::expected<void, ErrorCode> {
     if (endpoints.empty()) return {};
 
+    std::vector<MountedNoFSegmentSnapshot> mounted_nof;
+    nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_nof);
+    std::set<std::string> nof_endpoints;
+    std::set<std::string> nof_endpoints_to_probe;
+    for (const auto& endpoint : endpoints) {
+        if (endpoint.rfind("traddr:", 0) == 0)
+            nof_endpoints.insert(endpoint);
+    }
+    for (const auto& snapshot : mounted_nof) {
+        if (snapshot.status == SegmentStatus::OK &&
+            std::find(endpoints.begin(), endpoints.end(),
+                      snapshot.segment.te_endpoint) != endpoints.end()) {
+            nof_endpoints.insert(snapshot.segment.te_endpoint);
+            nof_endpoints_to_probe.insert(snapshot.segment.te_endpoint);
+        }
+    }
+    if (!nof_endpoints_to_probe.empty()) {
+        std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
+        nof_probe_requested_endpoints_.insert(
+            nof_endpoints_to_probe.begin(), nof_endpoints_to_probe.end());
+    }
+    std::vector<std::string> reported_endpoints;
+    for (const auto& endpoint : endpoints) {
+        if (!nof_endpoints.count(endpoint)) reported_endpoints.push_back(endpoint);
+    }
+    if (reported_endpoints.empty()) return {};
+
     std::vector<std::string> names;
     std::vector<std::string> segment_ids;
     {
@@ -13215,12 +13316,12 @@ auto MasterService::ReportInvalidReplicaEndpoints(
             segment_manager_.getSegmentAccess();
         std::vector<std::pair<Segment, UUID>> all_segments;
         (void)segment_access.GetAllSegments(all_segments);
-        names.reserve(endpoints.size());
-        segment_ids.reserve(endpoints.size());
+        names.reserve(reported_endpoints.size());
+        segment_ids.reserve(reported_endpoints.size());
         for (const auto& [segment, client_id] : all_segments) {
             (void)client_id;
-            if (std::find(endpoints.begin(), endpoints.end(),
-                          segment.te_endpoint) != endpoints.end()) {
+            if (std::find(reported_endpoints.begin(), reported_endpoints.end(),
+                          segment.te_endpoint) != reported_endpoints.end()) {
                 names.push_back(segment.name);
                 segment_ids.push_back(UuidToString(segment.id));
             }
@@ -13228,7 +13329,8 @@ auto MasterService::ReportInvalidReplicaEndpoints(
     }
 #ifdef STORE_USE_ETCD
     {
-        std::set<std::string> resolved(endpoints.begin(), endpoints.end());
+        std::set<std::string> resolved(reported_endpoints.begin(),
+                                       reported_endpoints.end());
         for (const auto& name : names) resolved.insert(name);
         std::vector<cvm::SegmentDescriptor> descriptors;
         ViewVersionId revision = 0;
@@ -13255,7 +13357,7 @@ auto MasterService::ReportInvalidReplicaEndpoints(
     {
         std::lock_guard<std::shared_mutex> lock(invalid_endpoints_mutex_);
         before = invalid_replica_endpoints_.size();
-        for (const auto& endpoint : endpoints) {
+        for (const auto& endpoint : reported_endpoints) {
             if (!endpoint.empty()) invalid_replica_endpoints_.insert(endpoint);
         }
         for (const auto& name : names) invalid_replica_endpoints_.insert(name);
@@ -13264,7 +13366,7 @@ auto MasterService::ReportInvalidReplicaEndpoints(
         after = invalid_replica_endpoints_.size();
     }
     LOG(WARNING) << "reported invalid replica endpoints: count="
-                 << endpoints.size()
+                 << reported_endpoints.size()
                  << ", resolved_segment_names=" << names.size()
                  << ", resolved_segment_ids=" << segment_ids.size()
                  << ", invalid_endpoints_total=" << before << "->" << after;
@@ -15558,6 +15660,88 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     pt_nof_evict.End(0);
 }
 
+void MasterService::StoreIsolationWatchLoop() {
+#ifdef STORE_USE_ETCD
+    const auto prefix = cvm::SegmentNeutralEntityPrefix(cluster_id_);
+    struct WatchState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool dirty{false};
+    } state;
+    const auto callback = [](void* context, const char*, size_t, const char*,
+                             size_t, int, int64_t) {
+        auto& watch = *static_cast<WatchState*>(context);
+        std::lock_guard<std::mutex> lock(watch.mutex);
+        watch.dirty = true;
+        watch.cv.notify_all();
+    };
+    while (store_isolation_running_.load()) {
+        std::vector<cvm::SegmentDescriptor> descriptors;
+        ViewVersionId revision = 0;
+        if (cvm::EtcdViewStore::LoadAllSegmentDescriptors(
+                cluster_id_, descriptors, revision) != ErrorCode::OK) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            continue;
+        }
+        std::unordered_set<std::string> isolated;
+        std::unordered_set<std::string> recovered_endpoints;
+        for (const auto& descriptor : descriptors) {
+            if (!descriptor.isolated && descriptor.store_lease_managed)
+                recovered_endpoints.insert(descriptor.te_endpoint);
+        }
+        for (const auto& descriptor : descriptors) {
+            if (!descriptor.isolated) continue;
+            if (!descriptor.segment_id.empty())
+                isolated.insert(descriptor.segment_id);
+            // A replacement Store uses a new segment ID but may reuse its
+            // transport endpoint. Do not exclude that healthy incarnation.
+            if (!recovered_endpoints.count(descriptor.te_endpoint)) {
+                if (!descriptor.te_endpoint.empty())
+                    isolated.insert(descriptor.te_endpoint);
+                if (!descriptor.segment_name.empty())
+                    isolated.insert(descriptor.segment_name);
+            }
+        }
+        {
+            std::unique_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);
+            store_isolated_endpoints_ = std::move(isolated);
+        }
+#ifdef USE_NOF
+        std::vector<MountedNoFSegmentSnapshot> mounted_nof;
+        nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_nof);
+        for (const auto& snapshot : mounted_nof) {
+            if (snapshot.status != SegmentStatus::OK) continue;
+            const auto id = UuidToString(snapshot.segment_id);
+            const auto descriptor = std::find_if(
+                descriptors.begin(), descriptors.end(), [&](const auto& entry) {
+                    return entry.segment_id == id && entry.isolated;
+                });
+            if (descriptor != descriptors.end())
+                TryUnmountNoFSegmentByHeartbeat(snapshot, "store_lease_expired");
+        }
+#endif
+        if (!store_isolation_running_.load()) break;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.dirty = false;
+        }
+        const auto watch = EtcdHelper::WatchWithPrefixFromRevision(
+            prefix.data(), prefix.size(), revision + 1, &state, callback);
+        if (watch != ErrorCode::OK) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            continue;
+        }
+        for (int i = 0; i < 600 && store_isolation_running_.load(); ++i) {
+            std::unique_lock<std::mutex> lock(state.mutex);
+            if (state.cv.wait_for(lock, std::chrono::seconds(1),
+                                  [&] { return state.dirty; }))
+                break;
+        }
+        (void)EtcdHelper::StopWatchWithPrefix(prefix, 1000);
+    }
+#endif
+}
+
 void MasterService::ClientMonitorFunc() {
     while (client_monitor_running_) {
         // RFC #4700 slice 1: liveness transitions retire clients and drive
@@ -15819,6 +16003,16 @@ void MasterService::NofHeartbeatThreadFunc() {
                     state.last_success_at = now;
                     state.next_probe_at = now + nof_heartbeat_interval_sec_ +
                                           std::chrono::milliseconds(spread_ms);
+                }
+                if (nof_probe_requested_endpoints_.erase(
+                        snapshot.segment.te_endpoint) != 0) {
+                    if (state.last_reported_probe_at ==
+                            std::chrono::steady_clock::time_point{} ||
+                        now - state.last_reported_probe_at >=
+                            std::chrono::seconds(1)) {
+                        state.next_probe_at = now;
+                        state.last_reported_probe_at = now;
+                    }
                 }
             }
 
@@ -17155,7 +17349,7 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.size = metadata.TotalLength();
     payload.replicas = replicas;
     payload.group_id = metadata.group_id;
-    payload.session_id = session_id;
+    payload.session_id = std::string(session_id);
     payload.data_type = metadata.data_type;
     payload.hard_pinned = metadata.IsHardPinned();
     payload.object_checksum = object_checksum;
@@ -17488,6 +17682,7 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
         // atomicity. Each source receives independently resequenced records.
         writer_config.max_entries_per_batch =
             std::min<size_t>(writer_config.max_entries_per_batch, 24);
+        writer_config.max_batch_bytes = 1024 * 1024;
         writer_config.max_buffered_bytes = 256ULL * 1024 * 1024;
         writer_config.buffer_during_retry = true;
         writer_config.prepare_entry = [this](OpLogEntry& entry) {

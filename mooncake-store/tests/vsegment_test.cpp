@@ -3289,6 +3289,44 @@ TEST(BuildDiscoveredQuotaPlanTest, AcceptsNonExclusiveSegmentsByDefault) {
     EXPECT_EQ(request.segments[0].capacity, 4096u);
 }
 
+TEST(BuildDiscoveredQuotaPlanTest, SkipsIsolatedStoreSegment) {
+    VSegmentUserPolicy policy;
+    policy.member_count = 2;
+    policy.stripe_size = 64;
+    policy.member_extent_size = 256;
+    policy.required_medium = "DRAM";
+    cvm::SegmentDescriptor healthy;
+    healthy.segment_id = "healthy";
+    healthy.te_endpoint = "healthy:1234";
+    healthy.host_id = "healthy";
+    healthy.medium = "DRAM";
+    healthy.capacity = 4096;
+    auto healthy_second = healthy;
+    healthy_second.segment_id = "healthy-second";
+    healthy_second.te_endpoint = "healthy-second:1234";
+    healthy_second.host_id = "healthy-second";
+    auto isolated = healthy;
+    isolated.segment_id = "isolated";
+    isolated.te_endpoint = "isolated:1234";
+    isolated.isolated = true;
+    cvm::MasterRegistration master;
+    master.master_id = "master";
+    cvm::MountEntry first, second, third;
+    first.segment_id = healthy.segment_id;
+    second.segment_id = healthy_second.segment_id;
+    third.segment_id = isolated.segment_id;
+    PartitionQuotaPlanRequest request;
+    std::string detail;
+    const auto error = BuildDiscoveredQuotaPlan(
+        policy, {healthy, healthy_second, isolated}, {master},
+        {{"master", first}, {"master", second}, {"master", third}}, &request,
+        &detail);
+    ASSERT_EQ(error, ErrorCode::OK) << detail;
+    ASSERT_EQ(request.segments.size(), 2u);
+    for (const auto& segment : request.segments)
+        EXPECT_NE(segment.segment_id, "isolated");
+}
+
 TEST(BuildDiscoveredQuotaPlanTest, AcceptsExclusiveSegmentsAndReadsRealFacts) {
     VSegmentUserPolicy policy;
     policy.member_count = 2;

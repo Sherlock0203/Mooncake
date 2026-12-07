@@ -263,6 +263,8 @@ class CvmController {
     std::string leader_control_raw_;
     bool leader_control_absent_{true};
     bool route_table_checked_{false};
+    std::chrono::steady_clock::time_point next_store_lease_scan_{};
+    void ReconcileStoreLeases();
     bool leader_ring_refresh_pending_{false};
     std::chrono::steady_clock::time_point next_snapshot_scan_{};
     std::chrono::steady_clock::time_point next_etcd_alarm_probe_{};

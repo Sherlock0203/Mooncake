@@ -301,14 +301,45 @@ ErrorCode EtcdViewStore::DeserializeSegmentDescriptor(
 
 ErrorCode EtcdViewStore::SaveSegmentDescriptor(
     const std::string& cluster_namespace, const SegmentDescriptor& desc) {
+    if (desc.segment_id.empty()) return ErrorCode::INVALID_PARAMS;
     const std::string key =
         SegmentNeutralEntityKey(cluster_namespace, desc.segment_id);
-    std::string value;
-    ErrorCode err = SerializeSegmentDescriptor(desc, value);
-    if (err != ErrorCode::OK) {
-        return err;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        std::string current;
+        EtcdRevisionId mod_revision = 0, read_revision = 0;
+        auto err = EtcdHelper::GetRevisioned(
+            key, false, current, mod_revision, read_revision);
+        if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST)
+            return err;
+        SegmentDescriptor next = desc;
+        const bool exists = err == ErrorCode::OK;
+        if (exists) {
+            SegmentDescriptor previous;
+            err = DeserializeSegmentDescriptor(current, previous);
+            if (err != ErrorCode::OK) return err;
+            // A remount must not erase the leader's isolation decision.
+            next.isolated = previous.isolated;
+            next.store_lease_managed |= previous.store_lease_managed;
+            if (next.store_instance_id.empty())
+                next.store_instance_id = previous.store_instance_id;
+            if (!previous.store_instance_id.empty() &&
+                previous.store_instance_id != next.store_instance_id) {
+                // A different Store incarnation must create a new segment ID.
+                return ErrorCode::INVALID_VERSION;
+            }
+        }
+        std::string value;
+        err = SerializeSegmentDescriptor(next, value);
+        if (err != ErrorCode::OK) return err;
+        const EtcdHelper::TxnCompare compare{
+            key,
+            exists ? EtcdHelper::TxnCompareKind::kModRevisionEquals
+                   : EtcdHelper::TxnCompareKind::kKeyNotExists,
+            {}, mod_revision};
+        err = EtcdHelper::TxnCompareAndPut({compare}, {{key, value}});
+        if (err != ErrorCode::ETCD_TRANSACTION_FAIL) return err;
     }
-    return EtcdHelper::Put(key.data(), key.size(), value.data(), value.size());
+    return ErrorCode::ETCD_TRANSACTION_FAIL;
 }
 
 ErrorCode EtcdViewStore::DeleteSegmentDescriptor(
@@ -350,6 +381,98 @@ ErrorCode EtcdViewStore::LoadAllSegmentDescriptors(
         out.push_back(std::move(desc));
     }
     return ErrorCode::OK;
+}
+
+ErrorCode EtcdViewStore::RegisterStoreWithLease(
+    const std::string& cluster_namespace, const std::string& te_endpoint,
+    const std::string& store_id, EtcdLeaseId lease_id) {
+    if (cluster_namespace.empty() || te_endpoint.empty() || store_id.empty() ||
+        lease_id == 0) return ErrorCode::INVALID_PARAMS;
+    const auto key = StoreRegistrationKey(cluster_namespace, te_endpoint);
+    return EtcdHelper::PutWithLease(key.data(), key.size(), store_id.data(),
+                                    store_id.size(), lease_id);
+}
+
+ErrorCode EtcdViewStore::LoadActiveStoreRegistrations(
+    const std::string& cluster_namespace,
+    std::map<std::string, std::string>& out) {
+    const auto prefix = StoreRegistrationPrefix(cluster_namespace);
+    const auto end = PrefixEnd(prefix);
+    std::string json;
+    EtcdRevisionId revision = 0;
+    auto err = EtcdHelper::GetRangeAsJson(prefix.data(), prefix.size(),
+                                          end.data(), end.size(), 0, json,
+                                          revision);
+    if (err != ErrorCode::OK) return err;
+    std::vector<RangeKvWithRevision> kvs;
+    err = ParseRangeJson(json, kvs);
+    if (err != ErrorCode::OK) return err;
+    std::map<std::string, std::string> active;
+    for (const auto& kv : kvs) {
+        if (kv.key.rfind(prefix, 0) == 0 && kv.key.size() > prefix.size())
+            active.emplace(kv.key.substr(prefix.size()), kv.value);
+    }
+    out = std::move(active);
+    return ErrorCode::OK;
+}
+
+ErrorCode EtcdViewStore::SetSegmentIsolation(
+    const std::string& cluster_namespace, const std::string& segment_id,
+    bool isolated, const CvmWriteFence& fence) {
+    if (segment_id.empty() || fence.master_id.empty() || fence.term <= 0)
+        return ErrorCode::INVALID_PARAMS;
+    const auto key = SegmentNeutralEntityKey(cluster_namespace, segment_id);
+    std::string raw;
+    EtcdRevisionId mod_revision = 0, read_revision = 0;
+    auto err = EtcdHelper::GetRevisioned(key, false, raw, mod_revision,
+                                         read_revision);
+    if (err != ErrorCode::OK) return err;
+    SegmentDescriptor descriptor;
+    err = DeserializeSegmentDescriptor(raw, descriptor);
+    if (err != ErrorCode::OK) return err;
+    if (descriptor.segment_id != segment_id || !descriptor.store_lease_managed)
+        return ErrorCode::INVALID_PARAMS;
+    if (descriptor.isolated == isolated) return ErrorCode::OK;
+    const auto store_key =
+        StoreRegistrationKey(cluster_namespace, descriptor.te_endpoint);
+    std::vector<EtcdHelper::TxnCompare> compares{
+        {MasterRegistrationKey(cluster_namespace, fence.master_id),
+         EtcdHelper::TxnCompareKind::kCreateRevisionEquals, {}, fence.term},
+        {key, EtcdHelper::TxnCompareKind::kModRevisionEquals, {}, mod_revision}};
+    if (isolated) {
+        std::string store_id;
+        EtcdRevisionId store_revision = 0, store_read_revision = 0;
+        err = EtcdHelper::GetRevisioned(store_key, false, store_id,
+                                        store_revision, store_read_revision);
+        if (err == ErrorCode::OK) {
+            if (store_id == descriptor.store_instance_id)
+                return ErrorCode::ETCD_TRANSACTION_FAIL;
+            compares.push_back({store_key,
+                                EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                                {}, store_revision});
+        } else if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+            compares.push_back({store_key,
+                                EtcdHelper::TxnCompareKind::kKeyNotExists});
+        } else {
+            return err;
+        }
+    } else {
+        std::string store_id;
+        EtcdRevisionId store_revision = 0, store_read_revision = 0;
+        err = EtcdHelper::GetRevisioned(store_key, false, store_id,
+                                        store_revision, store_read_revision);
+        if (err != ErrorCode::OK) return err;
+        if (store_id != descriptor.store_instance_id)
+            return ErrorCode::INVALID_VERSION;
+        compares.push_back({store_key,
+                            EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                            {}, store_revision});
+    }
+    descriptor.isolated = isolated;
+    std::string updated_raw;
+    err = SerializeSegmentDescriptor(descriptor, updated_raw);
+    if (err != ErrorCode::OK) return err;
+    return EtcdHelper::TxnCompareAndPut(compares, {{key, updated_raw}});
 }
 
 // ---- Per-master segment mount (snapshot/{id}/segments/{seg}) ----

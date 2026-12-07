@@ -2371,13 +2371,19 @@ class MasterService {
     struct NoFHeartbeatState {
         std::chrono::steady_clock::time_point next_probe_at{};
         std::chrono::steady_clock::time_point last_success_at{};
+        std::chrono::steady_clock::time_point last_reported_probe_at{};
         uint32_t consecutive_failures{0};
     };
     std::mutex nof_heartbeat_mutex_;
     std::unordered_map<UUID, NoFHeartbeatState, boost::hash<UUID>>
         nof_heartbeat_states_;
+    // Client reports schedule a probe; only a failed probe may retire NoF.
+    std::unordered_set<std::string> nof_probe_requested_endpoints_;
     std::thread nof_heartbeat_thread_;
     std::atomic<bool> nof_heartbeat_running_{false};
+    std::thread store_isolation_thread_;
+    std::atomic<bool> store_isolation_running_{false};
+    void StoreIsolationWatchLoop();
     static constexpr uint64_t kNoFHeartbeatThreadSleepMs = 100;
     mutable std::mutex nof_probe_fn_mutex_;
     NoFProbeFn nof_probe_fn_;
@@ -3263,6 +3269,7 @@ class MasterService {
     // Standby-restored memory endpoints remain unreadable until the owning
     // Client has successfully remounted them.
     std::unordered_set<std::string> invalid_replica_endpoints_;
+    std::unordered_set<std::string> store_isolated_endpoints_;
     // Guards invalid_replica_endpoints_. The read path (IsReplicaReadable, on
     // GetReplicaList) runs on many threads without snapshot_mutex_, while the
     // set is written during standby restore / remount / mount. A shared_mutex

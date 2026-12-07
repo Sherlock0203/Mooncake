@@ -179,6 +179,26 @@ python3 -m mooncake.mooncake_ssd_register \
 | `--password` | SSH password used to connect to target nodes. |
 | `--key-file` | SSH private key file used to connect to target nodes. |
 
+For CVM submaster HA (`STORE_USE_ETCD` build), run `nof_store_daemon` on the
+Store host under the same service supervisor as the NVMe-oF target. The one-shot
+registration command above is for a single-master deployment; a CVM submaster
+requires a Store lease before accepting a mount. The daemon both registers the
+segment and holds its lease. For one namespace, start:
+
+```bash
+nof_store_daemon <nqn> <nsid> <traddr> <trsvcid> <trtype> \
+    <master_addr> <etcd_endpoints> <cluster_namespace> [size_bytes]
+```
+
+For example, `trtype` is `RDMA`, `TCP`, or `URMA`; `etcd_endpoints` is a
+semicolon-separated list. Start one daemon per NoF namespace after the target
+is ready, and stop it when the target stops. The daemon creates the exact
+`/cvm/<namespace>/stores/<te_endpoint>` key with a 10-second lease, mounts the
+segment, and renews the lease every 3 seconds. On lease expiry it creates a new
+Store incarnation and remounts with a new segment ID. On graceful stop it
+unmounts and revokes the lease. The service supervisor should restart the
+daemon if it exits unexpectedly and tie its lifetime to the NVMe-oF target.
+
 ## 5. Unregister the NVMe-oF SSD Pool
 
 ### 5.1 Unregister a Specific SSD

@@ -657,6 +657,33 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitAssignsContiguousSequences) {
     EXPECT_EQ(3u, p3->sequence_id());
 }
 
+TEST(OrderedOpLogWriterAdmissionTest, RejectsAtomicGroupAboveByteLimit) {
+    FakeBatchWriter storage;
+    const auto example = MakeEntry();
+    const size_t one_entry_bytes =
+        sizeof(example) + example.tenant_id.size() +
+        example.object_key.size() + example.payload.size();
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 3,
+                                 .max_batch_bytes = one_entry_bytes},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    auto group = writer.ReserveBatch(2);
+    ASSERT_TRUE(group.has_value());
+    auto rejected = writer.CommitBatch(std::move(*group),
+                                       {MakeEntry(), MakeEntry()}, {});
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+
+    auto single = writer.Reserve();
+    ASSERT_TRUE(single.has_value());
+    auto accepted = writer.Commit(std::move(*single), MakeEntry(), {});
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_EQ(accepted->sequence_id(), 1u);
+}
+
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
 TEST(OrderedOpLogWriterMetricTest, RecordsDurabilityQueuesAndRetry) {
     FakeBatchWriter storage;

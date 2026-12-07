@@ -92,6 +92,7 @@ ErrorCode BuildDiscoveredQuotaPlan(
     std::set<std::string> seen;
     std::vector<std::string> insufficient_space;
     for (const auto& desc : descriptors) {
+        if (desc.isolated) continue;
         if (desc.segment_id.empty() || !seen.insert(desc.segment_id).second) {
             if (detail) *detail = "empty or duplicate CVM segment id";
             return ErrorCode::INVALID_PARAMS;

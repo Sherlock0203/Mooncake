@@ -1489,6 +1489,13 @@ class Client {
     bool route_watch_running_{false};
     std::thread storage_heartbeat_thread_;
     std::atomic<bool> storage_heartbeat_running_{false};
+    std::mutex store_lease_mutex_;
+    EtcdLeaseId store_lease_id_{0};
+    std::string store_lease_namespace_;
+    std::set<std::string> store_registered_endpoints_;
+    std::set<std::string> store_registration_cleanup_pending_;
+    std::thread store_lease_thread_;
+    std::atomic<bool> store_lease_running_{false};
     std::thread task_poll_thread_;
     std::atomic<bool> task_poll_running_{false};
     std::atomic<bool> last_ping_success_{false};
@@ -1506,6 +1513,9 @@ class Client {
     void RouteWatchLoop();
     void LeaderMonitorThreadMain();
     void StorageHeartbeatThreadMain();
+    ErrorCode EnsureStoreRegistration(const std::string& endpoint);
+    void ReleaseStoreRegistrationIfUnused(const std::string& endpoint);
+    void StoreLeaseThreadMain();
     // CVM 多 submaster：向所有 primary submaster 定向 Ping（不切换当前连接），
     // 各 submaster 收到 ping 后会保活该 client；返回 NEED_REMOUNT 的 submaster
     // 会被重新 mount（重新注册 segment）。单 submaster 失败不影响其他。

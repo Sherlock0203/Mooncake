@@ -128,6 +128,29 @@ TEST_F(NoFHeartbeatTest, NewlyMountedNoFSegmentHasInitialGracePeriod) {
     EXPECT_EQ(*failure_count, 0u);
 }
 
+TEST_F(NoFHeartbeatTest, ClientReportSchedulesProbeWithoutUnmounting) {
+    auto service = CreateService(/*heartbeat_interval_sec=*/5,
+                                 /*probe_timeout_ms=*/50,
+                                 /*failure_threshold=*/1);
+    std::atomic<int> probe_calls{0};
+    MasterServiceTestPeer(*service).SetNoFProbeFnForTesting(
+        [&probe_calls](const std::string&, uint32_t, std::string*) {
+            probe_calls.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        });
+
+    const UUID client_id = generate_uuid();
+    const NoFSegment segment = MakeNoFSegment("nof_seg_report", "nof_report");
+    ASSERT_TRUE(service->MountNoFSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service->ReportInvalidReplicaEndpoints({"nof_report"})
+                    .has_value());
+    ASSERT_TRUE(WaitForCondition(std::chrono::milliseconds(1500),
+                                 std::chrono::milliseconds(25),
+                                 [&]() { return probe_calls.load() >= 1; }));
+    EXPECT_TRUE(MasterServiceTestPeer(*service).IsNoFSegmentMountedForTesting(
+        segment.id));
+}
+
 TEST_F(NoFHeartbeatTest, FailedNoFSegmentUnmountsAfterThreshold) {
     auto service = CreateService(/*heartbeat_interval_sec=*/1,
                                  /*probe_timeout_ms=*/50,

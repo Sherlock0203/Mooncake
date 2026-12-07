@@ -610,6 +610,10 @@ Client::~Client() {
         mounted_segments_.clear();
         gracefully_unmounting_segments_.clear();
     }
+    store_lease_running_ = false;
+    if (store_lease_thread_.joinable()) store_lease_thread_.join();
+    if (store_lease_id_ != 0)
+        (void)EtcdHelper::RevokeLease(store_lease_id_);
 
     for (auto& entry : graceful_cleanup_callbacks) {
         if (entry.second) {
@@ -1514,6 +1518,111 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         if (!task_poll_running_.exchange(true)) {
             task_poll_thread_ =
                 std::thread([this]() { this->TaskPollThreadMain(); });
+        }
+    }
+
+    ErrorCode Client::EnsureStoreRegistration(const std::string& endpoint) {
+        const auto ns = master_client_.RoutingNamespace();
+        if (endpoint.empty()) return ErrorCode::INVALID_PARAMS;
+        if (ns.empty()) {
+            std::lock_guard<std::mutex> addr_lock(
+                cvm_submaster_addresses_mutex_);
+            return cvm_submaster_addresses_.empty()
+                       ? ErrorCode::OK
+                       : ErrorCode::INVALID_PARAMS;
+        }
+        std::lock_guard<std::mutex> lock(store_lease_mutex_);
+        bool new_lease = false;
+        if (store_lease_id_ == 0) {
+            auto err = EtcdHelper::GrantLease(10, store_lease_id_);
+            if (err != ErrorCode::OK) return err;
+            store_lease_namespace_ = ns;
+            new_lease = true;
+        }
+        const auto err = cvm::EtcdViewStore::RegisterStoreWithLease(
+            store_lease_namespace_, endpoint, UuidToString(client_id_),
+            store_lease_id_);
+        if (err != ErrorCode::OK) {
+            if (new_lease) {
+                (void)EtcdHelper::RevokeLease(store_lease_id_);
+                store_lease_id_ = 0;
+            }
+            return err;
+        }
+        store_registered_endpoints_.insert(endpoint);
+        store_registration_cleanup_pending_.erase(endpoint);
+        if (!store_lease_running_.exchange(true)) {
+            store_lease_thread_ =
+                std::thread([this] { StoreLeaseThreadMain(); });
+        }
+        return ErrorCode::OK;
+    }
+
+    void Client::ReleaseStoreRegistrationIfUnused(
+        const std::string& endpoint) {
+        if (std::any_of(mounted_segments_.begin(), mounted_segments_.end(),
+                        [&](const auto& entry) {
+                            return entry.second.te_endpoint == endpoint;
+                        })) return;
+        std::lock_guard<std::mutex> lock(store_lease_mutex_);
+        if (store_registered_endpoints_.erase(endpoint) == 0) return;
+        if (store_registered_endpoints_.empty()) {
+            if (store_lease_id_ != 0)
+                (void)EtcdHelper::RevokeLease(store_lease_id_);
+            store_lease_id_ = 0;
+            store_registration_cleanup_pending_.clear();
+        } else {
+            store_registration_cleanup_pending_.insert(endpoint);
+        }
+    }
+
+    void Client::StoreLeaseThreadMain() {
+        while (store_lease_running_.load()) {
+            {
+                std::lock_guard<std::mutex> lock(store_lease_mutex_);
+                for (auto it = store_registration_cleanup_pending_.begin();
+                     it != store_registration_cleanup_pending_.end();) {
+                    const auto key = cvm::StoreRegistrationKey(
+                        store_lease_namespace_, *it);
+                    const auto err = EtcdHelper::TxnCompareAndPut(
+                        {{key, EtcdHelper::TxnCompareKind::kValueEquals,
+                          UuidToString(client_id_)}},
+                        {}, {key});
+                    if (err == ErrorCode::OK ||
+                        err == ErrorCode::ETCD_TRANSACTION_FAIL) {
+                        it = store_registration_cleanup_pending_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (store_lease_id_ != 0 &&
+                    EtcdHelper::KeepAliveOnce(store_lease_id_, 1000) !=
+                        ErrorCode::OK) {
+                    store_lease_id_ = 0;
+                }
+                if (store_lease_id_ == 0 &&
+                    !store_registered_endpoints_.empty()) {
+                    EtcdLeaseId replacement = 0;
+                    if (EtcdHelper::GrantLease(10, replacement) == ErrorCode::OK) {
+                        bool registered = true;
+                        for (const auto& endpoint : store_registered_endpoints_) {
+                            if (cvm::EtcdViewStore::RegisterStoreWithLease(
+                                    store_lease_namespace_, endpoint,
+                                    UuidToString(client_id_), replacement) !=
+                                ErrorCode::OK) {
+                                registered = false;
+                            }
+                        }
+                        if (registered) {
+                            store_lease_id_ = replacement;
+                        } else {
+                            (void)EtcdHelper::RevokeLease(replacement);
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < 30 && store_lease_running_.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
 
@@ -6258,7 +6367,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 // engine, we can continue
             }
 
+            const auto endpoint = it->second.te_endpoint;
             mounted_segments_.erase(it);
+            ReleaseStoreRegistrationIfUnused(endpoint);
             return {};
         }
 
@@ -6345,6 +6456,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                     segment.te_endpoint = local_hostname_;
                 }
 
+                const auto store_registration =
+                    EnsureStoreRegistration(segment.te_endpoint);
+                if (store_registration != ErrorCode::OK) {
+                    (void)transfer_engine_->unregisterLocalMemory(
+                        const_cast<void*>(buffer));
+                    return tl::unexpected(store_registration);
+                }
+
                 // Only CPU memory on classic RDMA owners enables gather.
                 // Service setup failure leaves the existing direct path available.
                 if (SupportsGatherRead() && protocol == "rdma" &&
@@ -6403,6 +6522,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         LOG(ERROR)
                             << "mount_segment_to_all_submasters_failed base="
                             << buffer << " size=" << size;
+                        ReleaseStoreRegistrationIfUnused(segment.te_endpoint);
                         return tl::unexpected(ErrorCode::RPC_FAIL);
                     }
                 } else {
@@ -6415,6 +6535,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                         LOG(ERROR)
                             << "mount_segment_to_master_failed base=" << buffer
                             << " size=" << size << ", error=" << err;
+                        ReleaseStoreRegistrationIfUnused(segment.te_endpoint);
                         return tl::unexpected(err);
                     }
                 }
