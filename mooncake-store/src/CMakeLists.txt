@@ -147,6 +147,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha_metric_manager.cpp)
 
 set(MOONCAKE_STORE_CLIENT_SOURCES
+    ub/ub_port_watcher.cpp
+    ub/ub_xalarm_client.cpp
     common/client_buffer_allocation.cpp
     mmap_arena.cpp
     config/hugepage_config.cpp
@@ -861,6 +863,14 @@ endif()
 if(USE_TENT)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_TENT)
   target_link_libraries(mooncake_store_client_objects PRIVATE tent)
+endif()
+if(STORE_XALARM_FOUND)
+  target_compile_definitions(mooncake_store_client_objects
+                             PRIVATE MC_STORE_HAVE_XALARM)
+  target_include_directories(mooncake_store_client_objects
+                             PRIVATE ${XALARM_INCLUDE_DIR})
+  target_link_libraries(mooncake_store_client_objects
+                        PRIVATE ${XALARM_LIBRARY})
 endif()
 
 # Reduced Store library linked by mooncake_master.

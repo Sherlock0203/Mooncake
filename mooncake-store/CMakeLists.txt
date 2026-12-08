@@ -59,6 +59,24 @@ if (NOT STORE_USE_ETCD AND NOT STORE_USE_REDIS AND NOT STORE_USE_K8S_LEASE)
     message(STATUS "Store HA backends are disabled")
 endif()
 
+# Optional libxalarm dependency for the UB port watcher (store client).
+# Design: docs/analyze/store-ub-link-watch-design.md. When OFF or not found,
+# the watcher builds in sysfs-only mode (no hard dependency on openEuler).
+option(STORE_USE_XALARM "link libxalarm for UB link-event subscription" OFF)
+set(STORE_XALARM_FOUND FALSE)
+if(STORE_USE_XALARM)
+  find_path(XALARM_INCLUDE_DIR xalarm/register_xalarm.h)
+  find_library(XALARM_LIBRARY NAMES xalarm)
+  if(XALARM_INCLUDE_DIR AND XALARM_LIBRARY)
+    set(STORE_XALARM_FOUND TRUE)
+    message(STATUS "Store UB port watcher: libxalarm enabled (${XALARM_LIBRARY})")
+  else()
+    message(WARNING
+      "STORE_USE_XALARM=ON but libxalarm not found; "
+      "UB port watcher falls back to sysfs-only mode")
+  endif()
+endif()
+
 # Add subdirectories
 add_subdirectory(src)
 

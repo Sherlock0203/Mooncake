@@ -52,6 +52,22 @@ target_include_directories(
 target_compile_definitions(ub_allocator_lifecycle_test PRIVATE USE_CUDA)
 target_link_libraries(ub_allocator_lifecycle_test PRIVATE pthread)
 add_test(NAME ub_allocator_lifecycle_test COMMAND ub_allocator_lifecycle_test)
+# UB port watcher (design S1+S2): self-contained component test. Compiles the
+# two sources directly; no full store runtime / hardware needed (fake sysfs
+# tree + FakeXalarmClient).
+add_executable(
+  ub_port_watcher_test ub_port_watcher_test.cpp ../src/ub/ub_port_watcher.cpp
+  ../src/ub/ub_xalarm_client.cpp)
+target_include_directories(ub_port_watcher_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ub_port_watcher_test PRIVATE glog::glog gtest gtest_main
+                                                   pthread)
+if(STORE_XALARM_FOUND)
+  target_compile_definitions(ub_port_watcher_test PRIVATE MC_STORE_HAVE_XALARM)
+  target_include_directories(ub_port_watcher_test PRIVATE ${XALARM_INCLUDE_DIR})
+  target_link_libraries(ub_port_watcher_test PRIVATE ${XALARM_LIBRARY})
+endif()
+add_test(NAME ub_port_watcher_test COMMAND ub_port_watcher_test)
 add_test(
   NAME spdk_link_dependencies_test
   COMMAND
@@ -553,6 +569,8 @@ set_tests_properties(dummy_client_object_checksum_test
                      PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
 add_store_test(uds_transport_test uds_transport_test.cpp)
 add_store_test(health_check_test health_check_test.cpp)
+add_store_test(real_client_ub_port_watcher_test
+               real_client_ub_port_watcher_test.cpp)
 if(MOONCAKE_OSS_ADAPTER_ENABLED)
   add_store_test(oss_adapter_config_test oss_adapter_config_test.cpp)
   add_store_test(oss_adapter_test oss_adapter_test.cpp)

@@ -380,6 +380,10 @@ class RealClient : public PyClient {
 
     int tearDownAll();
 
+    // Test-only: whether the UB port watcher observation hook is running
+    // (docs/analyze/store-ub-link-watch-design.md, S3).
+    bool UbPortWatcherRunningForTesting() const;
+
     // Test-only seam: when set, setup_internal() builds the NoF runtime from
     // this factory instead of CreateNofRuntime(). Not thread-safe; set before
     // setup and reset (pass nullptr) after the test.
@@ -1227,6 +1231,10 @@ class RealClient : public PyClient {
     // the config dict in setup_internal. See
     // docs/source/design/store/ssd-prefetch.md.
     std::unique_ptr<SsdPrefetcher> prefetcher_;
+    // UB port state observer (observation only). Started at the tail of
+    // setup_internal(), stopped in tearDownAll_internal(). See
+    // docs/analyze/store-ub-link-watch-design.md.
+    std::unique_ptr<class UbPortWatcher> ub_port_watcher_;
     bool enable_ssd_prefetch_ = false;
     int64_t ssd_prefetch_cooldown_sec_ = DEFAULT_SSD_PREFETCH_COOLDOWN_SEC;
     int64_t ssd_prefetch_dedup_ttl_sec_ = DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC;
