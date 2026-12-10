@@ -146,6 +146,13 @@ endif()
 add_subdirectory(master_service)
 
 add_store_test(master_service_test master_service_test.cpp)
+# Store / client fault handling of an in-process MasterService (reported
+# endpoints, offboarding, liveness recovery) on the existing fixture and test
+# peer. Needs a reachable etcd (MOONCAKE_TEST_ETCD_ENDPOINTS, default
+# 127.0.0.1:2379) and skips without one. See
+# docs/analyze/store-client-fault-test-design.md (U track).
+add_store_test(store_fault_service_test store_fault_service_test.cpp)
+set_tests_properties(store_fault_service_test PROPERTIES TIMEOUT 300)
 add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
 add_store_test(master_service_probe_policy_test
@@ -752,6 +759,32 @@ target_link_libraries(
 add_test(NAME route_refresh_test
          COMMAND route_refresh_test --etcd_endpoints=127.0.0.1:2379)
 set_tests_properties(route_refresh_test PROPERTIES TIMEOUT 300)
+
+# Drives the Store lease / segment isolation contracts of EtcdViewStore
+# (isolation CAS and fencing, descriptor merge rules, registration lease
+# lifetime) against a real etcd through its public static API only. It takes
+# --etcd_endpoints and brings its own main() to parse it, so gtest_main is not
+# linked; CTest is given the port because it cannot pass flags otherwise. Two
+# cases wait for a lease to expire. See
+# docs/analyze/store-client-fault-test-design.md (E track).
+add_executable(store_lease_etcd_test store_lease_etcd_test.cpp)
+target_include_directories(store_lease_etcd_test
+                           PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+target_link_libraries(
+  store_lease_etcd_test
+  PRIVATE mooncake_store
+          master_service_test_peer
+          transfer_engine
+          cachelib_memory_allocator
+          ${ETCD_WRAPPER_LIB}
+          glog::glog
+          gflags::gflags
+          ibverbs
+          gtest
+          pthread)
+add_test(NAME store_lease_etcd_test
+         COMMAND store_lease_etcd_test --etcd_endpoints=127.0.0.1:2379)
+set_tests_properties(store_lease_etcd_test PROPERTIES TIMEOUT 300)
 
 foreach(
   target
