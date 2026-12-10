@@ -727,6 +727,32 @@ add_test(NAME cvm_controller_ha_test
          COMMAND cvm_controller_ha_test --etcd_endpoints=127.0.0.1:2379)
 set_tests_properties(cvm_controller_ha_test PROPERTIES TIMEOUT 1200)
 
+# Drives the route refresh paths of MasterClient (10 s read rate limit, error
+# caching, monotonicity, layout rejection, legacy fallback) against a real etcd
+# through its public API only. It takes --etcd_endpoints and brings its own
+# main() to parse it, so gtest_main is not linked; CTest is given the port
+# because it cannot pass flags otherwise. Two cases wait out the 10 s read
+# window, so the budget is bounded but generous. See
+# docs/analyze/route-watch-loop-ut-design.md (T1).
+add_executable(route_refresh_test route_refresh_test.cpp)
+target_include_directories(route_refresh_test
+                           PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+target_link_libraries(
+  route_refresh_test
+  PRIVATE mooncake_store
+          master_service_test_peer
+          transfer_engine
+          cachelib_memory_allocator
+          ${ETCD_WRAPPER_LIB}
+          glog::glog
+          gflags::gflags
+          ibverbs
+          gtest
+          pthread)
+add_test(NAME route_refresh_test
+         COMMAND route_refresh_test --etcd_endpoints=127.0.0.1:2379)
+set_tests_properties(route_refresh_test PROPERTIES TIMEOUT 300)
+
 foreach(
   target
   hot_standby_service_test oplog_applier_test oplog_batch_codec_test
