@@ -1091,6 +1091,22 @@ TEST_P(SubmasterSnapshotRecoveryTest,
         EXPECT_EQ(Exists(suffix_key), ErrorCode::OBJECT_NOT_FOUND);
         EXPECT_EQ(Exists(tail_key), ErrorCode::OBJECT_NOT_FOUND);
     }
+    if (GetParam() == SnapshotBaseline::PeerLatest) {
+        const auto fresh = NewKeyOnPartition(partition_id);
+        ASSERT_FALSE(fresh.empty());
+        const auto store = AddWriteStore("default", after->primary_id);
+        ASSERT_TRUE(store) << clientError();
+        const auto durable_before = DurableBatchId(partition_id);
+        ASSERT_TRUE(durable_before);
+        ASSERT_TRUE(cluster().WaitForExpectedResult(
+            [&] { return PutOnSegment(fresh, "after-peer-takeover",
+                                      store->segment) == ErrorCode::OK; },
+            kDefaultWaitMs, 500));
+        EXPECT_TRUE(WaitGetEquals(fresh, "after-peer-takeover"));
+        EXPECT_TRUE(cluster().WaitForExpectedResult(
+            [&] { return DurableBatchId(partition_id) > durable_before; },
+            kDefaultWaitMs));
+    }
     EXPECT_EQ(hold_snapshot.Release(), ErrorCode::OK);
 }
 

@@ -44,3 +44,94 @@ foreach(ST_TEST_SRC IN LISTS ST_SUBMASTER_TEST_SRCS)
   set_tests_properties(mooncake_store_st_${ST_TEST_NAME}
                        PROPERTIES LABELS "st;submaster" TIMEOUT 3600)
 endforeach()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(
+    Python3 3.9
+    COMPONENTS Interpreter
+    QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME mooncake_store_watchdog_ut
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../watchdog_test.py)
+    set_tests_properties(mooncake_store_watchdog_ut PROPERTIES LABELS
+                                                               "ut;watchdog")
+    add_test(
+      NAME mooncake_store_st_watchdog
+      COMMAND
+        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/watchdog_st.py
+        --master $<TARGET_FILE:mooncake_master> --monitor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mooncake_monitor.py)
+    set_tests_properties(
+      mooncake_store_st_watchdog PROPERTIES LABELS "st;submaster;watchdog"
+                                            TIMEOUT 240 SKIP_RETURN_CODE 77)
+    add_test(
+      NAME mooncake_store_st_watchdog_dual
+      COMMAND
+        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/watchdog_st.py
+        --master $<TARGET_FILE:mooncake_master> --monitor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mooncake_monitor.py --fault
+        dual)
+    set_tests_properties(
+      mooncake_store_st_watchdog_dual
+      PROPERTIES LABELS "st;submaster;watchdog" TIMEOUT 240 SKIP_RETURN_CODE 77)
+    add_test(
+      NAME mooncake_store_st_watchdog_guardrails
+      COMMAND
+        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/watchdog_st.py
+        --master $<TARGET_FILE:mooncake_master> --monitor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mooncake_monitor.py --fault
+        guardrails)
+    set_tests_properties(
+      mooncake_store_st_watchdog_guardrails
+      PROPERTIES LABELS "st;submaster;watchdog" TIMEOUT 180 SKIP_RETURN_CODE 77)
+    add_test(
+      NAME mooncake_store_st_watchdog_restart_budget
+      COMMAND
+        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/watchdog_st.py
+        --master $<TARGET_FILE:mooncake_master> --monitor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mooncake_monitor.py --fault
+        restart-budget)
+    set_tests_properties(
+      mooncake_store_st_watchdog_restart_budget
+      PROPERTIES LABELS "st;submaster;watchdog" TIMEOUT 120 SKIP_RETURN_CODE 77)
+    if(MOONCAKE_ENABLE_TEST_FAILPOINTS)
+      add_executable(submaster_watchdog_client watchdog_client.cpp)
+      target_link_libraries(submaster_watchdog_client PRIVATE mooncake_store
+                                                              glog::glog)
+      add_test(
+        NAME mooncake_store_st_watchdog_business
+        COMMAND
+          ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/watchdog_st.py
+          --master $<TARGET_FILE:mooncake_master> --monitor
+          ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mooncake_monitor.py --fault
+          business --client $<TARGET_FILE:submaster_watchdog_client>)
+      set_tests_properties(
+        mooncake_store_st_watchdog_business
+        PROPERTIES LABELS "st;submaster;watchdog" TIMEOUT 300 SKIP_RETURN_CODE
+                   77)
+      add_test(
+        NAME mooncake_store_st_watchdog_peer_unreachable
+        COMMAND
+          ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/watchdog_st.py
+          --master $<TARGET_FILE:mooncake_master> --monitor
+          ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mooncake_monitor.py --fault
+          peer --client $<TARGET_FILE:submaster_watchdog_client>)
+      set_tests_properties(
+        mooncake_store_st_watchdog_peer_unreachable
+        PROPERTIES LABELS "st;submaster;watchdog" TIMEOUT 240 SKIP_RETURN_CODE
+                   77)
+      add_test(
+        NAME mooncake_store_st_watchdog_cvm
+        COMMAND
+          ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/watchdog_st.py
+          --master $<TARGET_FILE:mooncake_master> --monitor
+          ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mooncake_monitor.py --fault
+          cvm)
+      set_tests_properties(
+        mooncake_store_st_watchdog_cvm
+        PROPERTIES LABELS "st;submaster;watchdog" TIMEOUT 240 SKIP_RETURN_CODE
+                   77)
+    endif()
+  endif()
+endif()

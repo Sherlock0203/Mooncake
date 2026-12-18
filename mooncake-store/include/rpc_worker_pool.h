@@ -8,12 +8,15 @@
 #include <utility>
 #include <vector>
 
+#include <asio/post.hpp>
 #include <asio/thread_pool.hpp>
 #include <async_simple/coro/Lazy.h>
 #include <ylt/coro_io/coro_io.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <ylt/util/type_traits.h>
 #include <ylt/util/utils.hpp>
+
+#include "ha/submaster_watchdog.h"
 
 namespace mooncake {
 
@@ -37,12 +40,23 @@ class PooledHandler<Method, Service, std::tuple<Params...>> {
     using Result = ::util::function_return_type_t<decltype(Method)>;
 
    public:
-    PooledHandler(Service& service, asio::thread_pool::executor_type executor)
-        : service_(service), executor_(executor) {}
+    PooledHandler(Service& service, asio::thread_pool::executor_type executor,
+                  std::shared_ptr<watchdog::WorkProgress> progress)
+        : service_(service), executor_(executor), progress_(std::move(progress)) {}
 
     async_simple::coro::Lazy<Result> Handle(Params... params) {
         auto result = co_await coro_io::post(
             [&]() -> Result {
+                struct Work {
+                    watchdog::WorkProgress* progress;
+                    ~Work() {
+                        if (progress) {
+                            ++progress->completed;
+                            --progress->running;
+                        }
+                    }
+                } work{progress_.get()};
+                if (work.progress) ++work.progress->running;
                 return (service_.*Method)(std::move(params)...);
             },
             executor_);
@@ -52,6 +66,7 @@ class PooledHandler<Method, Service, std::tuple<Params...>> {
    private:
     Service& service_;
     asio::thread_pool::executor_type executor_;
+    std::shared_ptr<watchdog::WorkProgress> progress_;
 };
 
 }  // namespace rpc_worker_pool_detail
@@ -66,11 +81,28 @@ class RpcWorkerPool {
    public:
     // asio starts no threads for a count of 0, which would leave every
     // pooled call queued forever, so at least one worker is started.
-    explicit RpcWorkerPool(size_t thread_count)
-        : threads_(std::max<size_t>(thread_count, 1)) {}
+    explicit RpcWorkerPool(size_t thread_count, bool track_progress = false)
+        : threads_(std::max<size_t>(thread_count, 1)),
+          progress_(track_progress ? std::make_shared<watchdog::WorkProgress>()
+                                   : nullptr) {}
+
+    void PublishWatchdogProbe() {
+        if (!progress_) return;
+        watchdog::HealthSocket::SetBusinessProbe(
+            [executor = threads_.get_executor(), progress = progress_] {
+                asio::post(executor, [progress] {
+                    ++progress->probe;
+                    progress->probe_pending.store(false);
+                });
+            },
+            progress_);
+    }
     // Waits for the calls already queued. Destroy it after the server has
     // stopped and before the service the handlers call into.
-    ~RpcWorkerPool() { threads_.join(); }
+    ~RpcWorkerPool() {
+        if (progress_) watchdog::HealthSocket::SetBusinessProbe({});
+        threads_.join();
+    }
 
     RpcWorkerPool(const RpcWorkerPool&) = delete;
     RpcWorkerPool& operator=(const RpcWorkerPool&) = delete;
@@ -81,7 +113,7 @@ class RpcWorkerPool {
     void Register(coro_rpc::coro_rpc_server& server, Service& service) {
         using Handler = rpc_worker_pool_detail::PooledHandler<Method, Service>;
         auto handler =
-            std::make_shared<Handler>(service, threads_.get_executor());
+            std::make_shared<Handler>(service, threads_.get_executor(), progress_);
         server.register_handler<&Handler::Handle>(handler.get(),
                                                   coro_rpc::func_id<Method>());
         handlers_.push_back(std::move(handler));
@@ -89,6 +121,7 @@ class RpcWorkerPool {
 
    private:
     asio::thread_pool threads_;
+    std::shared_ptr<watchdog::WorkProgress> progress_;
     std::vector<std::shared_ptr<void>> handlers_;
 };
 

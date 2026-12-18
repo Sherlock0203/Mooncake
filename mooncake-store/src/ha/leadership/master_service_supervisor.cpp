@@ -1,5 +1,7 @@
 #include "ha/leadership/master_service_supervisor.h"
 
+#include "ha/submaster_watchdog.h"
+
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -734,6 +736,7 @@ class PartitionStandbyRuntime {
 
     bool ReplayCancelled() {
         if (stop_.load()) return true;
+        watchdog::HealthSocket::ReportReplay();
         // Keep this on the replay thread so a renewed registration cannot
         // hide a blocked replay loop.
         const auto now = std::chrono::steady_clock::now();
@@ -1253,6 +1256,11 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                      "required";
                               return -1;
                           }
+                          watchdog::HealthSocket health_socket;
+                          if (cvm_required && !health_socket.Start()) {
+                              LOG(ERROR) << "Failed to bind SubMaster health socket";
+                              return -1;
+                          }
                           if (cvm_required) {
                               if (!config.enable_oplog_snapshot) {
                                   LOG(WARNING)
@@ -1595,10 +1603,15 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                           ->StopHttpMetadataCleanup();
                                   };
 
+                                  const char* health_socket_path =
+                                      std::getenv("MOONCAKE_SUBMASTER_HEALTH_SOCKET");
                                   worker_pool = std::make_unique<RpcWorkerPool>(
                                       config.handler_worker_thread_num != 0
                                           ? config.handler_worker_thread_num
-                                          : config.rpc_thread_num);
+                                          : config.rpc_thread_num,
+                                      cvm_required && health_socket_path &&
+                                          *health_socket_path);
+                                  worker_pool->PublishWatchdogProbe();
                                   mooncake::RegisterRpcService(
                                       server, *wrapped_master_service,
                                       worker_pool.get());

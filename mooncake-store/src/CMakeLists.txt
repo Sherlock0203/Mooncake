@@ -92,6 +92,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/common/redis/redis_connection.cpp
     ha/leadership/backends/redis/redis_leader_coordinator.cpp
     ha/leadership/master_service_supervisor.cpp
+    ha/submaster_watchdog.cpp
     shutdown_request.cpp
     ha/master_metrics_reporter.cpp
     ha/kv/etcd_ha_kv_backend.cpp
@@ -1029,6 +1030,12 @@ if(CMAKE_BUILD_TYPE_UPPER STREQUAL "RELEASE")
   target_link_options(mooncake_master PRIVATE -Os -s)
 endif()
 install(TARGETS mooncake_master DESTINATION bin)
+if(STORE_USE_ETCD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  install(
+    PROGRAMS ../tools/mooncake_monitor.py
+    DESTINATION bin
+    RENAME mooncake-monitor)
+endif()
 
 # 930: VSegment quota planner tool.
 add_executable(vsegment_quota_planner ../tools/vsegment_quota_planner.cpp)

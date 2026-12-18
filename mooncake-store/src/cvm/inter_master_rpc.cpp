@@ -8,6 +8,7 @@
 #include <glog/logging.h>
 
 #include "cvm/etcd_view_store.h"
+#include "ha/oplog/oplog_test_failpoint.h"
 #include "master_client.h"
 #include "rpc_service.h"
 #include "store_rpc_client_io_context.h"
@@ -16,6 +17,14 @@ namespace mooncake {
 namespace cvm {
 
 namespace {
+
+#ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
+bool PeerRpcUnavailableForTest() {
+    if (!TestFailPoint::Armed("submaster_peer_rpc_unreachable")) return false;
+    LOG_EVERY_N(INFO, 100) << "event=test_submaster_peer_rpc_blocked";
+    return true;
+}
+#endif
 
 std::string JoinStrings(const std::vector<std::string>& parts) {
     std::string out;
@@ -222,6 +231,9 @@ tl::expected<bool, ErrorCode> InterMasterRpcClient::StagePartitionSnapshot(
 template <auto Method, auto LegacyMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::InvokeSnapshotRpc(
     const std::string& peer, Args&&... args) {
+#ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
+    if (PeerRpcUnavailableForTest()) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+#endif
     std::shared_ptr<SnapshotPeerConnection> connection;
     std::string business_endpoint;
     {
@@ -561,6 +573,9 @@ void InterMasterRpcClient::RefreshLoop() {
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::invoke_rpc(
     const std::string& address, Args&&... args) {
+#ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
+    if (PeerRpcUnavailableForTest()) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+#endif
     auto pool = pool_accessor_.GetOrCreateClientPool(address);
     auto rpc_result = async_simple::coro::syncAwait(
         [&]() -> async_simple::coro::Lazy<

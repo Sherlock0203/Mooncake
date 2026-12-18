@@ -232,6 +232,107 @@ TEST_F(SubmasterIsolatedOwnerTest, LosingOnlyEtcdFencesTheOldOwner) {
     EXPECT_EQ(recovered->epoch, after->epoch);
 }
 
+class SubmasterMinorityRecoveryTest : public SubmasterControlPlaneFaultTest {
+   protected:
+    void ConfigureCluster(SubmasterClusterOptions& opts) override {
+        opts.numEtcd = 3;
+        opts.numMasters = 5;
+        opts.standbyCopies = 2;
+        opts.masterEtcdMembers = {{0, 0}, {1, 0}, {2, 0}, {3, 1}, {4, 2}};
+    }
+};
+
+TEST_F(SubmasterMinorityRecoveryTest, TwoConnectedMastersTakeOverFullKeyDomain) {
+    const auto members = LoadMasters();
+    ASSERT_EQ(members.size(), 5u);
+    ASSERT_NO_FATAL_FAILURE(PauseAutomaticMigration(members.front()));
+    const auto before = LoadPartitions();
+    ASSERT_EQ(before.size(), cvm::kPartitionCount);
+    const auto isolated = [&](const std::string& id) {
+        return id == MasterId(0) || id == MasterId(1) || id == MasterId(2);
+    };
+    const auto healthy = std::find_if(before.begin(), before.end(), [&](const auto& p) {
+        return !isolated(p.primary_id);
+    });
+    ASSERT_NE(healthy, before.end());
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    const auto healthy_key = NewKeyOnPartition(healthy->partition_id);
+    ASSERT_FALSE(healthy_key.empty());
+    ASSERT_EQ(Put(healthy_key, "healthy"), ErrorCode::OK);
+
+    std::vector<std::string> keys;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto assignment = std::find_if(before.begin(), before.end(), [&](const auto& p) {
+            return p.primary_id == MasterId(i);
+        });
+        ASSERT_NE(assignment, before.end());
+        keys.push_back(NewKeyOnPartition(assignment->partition_id));
+        ASSERT_FALSE(keys.back().empty());
+        ASSERT_EQ(Put(keys.back(), "before"), ErrorCode::OK);
+        ASSERT_TRUE(cluster().WaitForExpectedResult(
+            [&] { return DurableBatchId(assignment->partition_id).value_or(0) > 0; },
+            kDefaultWaitMs));
+    }
+
+    ASSERT_TRUE(cluster().StopEtcdMember(0));
+    const auto remaining = WaitForMembership(2);
+    ASSERT_EQ(remaining.size(), 2u);
+    EXPECT_FALSE(isolated(remaining.front().master_id));
+    EXPECT_FALSE(isolated(remaining.back().master_id));
+    ASSERT_TRUE(WaitForLeader(remaining.front()));
+    EXPECT_EQ(EtcdGet(cvm::CvmLeaderKey(cluster().ns())),
+              cvm::CvmLeaderValue(remaining.front().master_id,
+                                  remaining.front().create_revision));
+    ASSERT_TRUE(WaitGetEquals(healthy_key, "healthy"));
+    ASSERT_TRUE(WaitAllPartitionsStable(145)) << cluster().LastFailure();
+
+    const auto after = LoadPartitions();
+    const auto route = LoadRoute();
+    ASSERT_EQ(after.size(), before.size());
+    ASSERT_TRUE(route);
+    ASSERT_EQ(route->entries.size(), after.size());
+    for (size_t i = 0; i < before.size(); ++i) {
+        SCOPED_TRACE(before[i].partition_id);
+        EXPECT_FALSE(isolated(after[i].primary_id));
+        EXPECT_EQ(after[i].partition_id, before[i].partition_id);
+        EXPECT_EQ(after[i].epoch, before[i].epoch + (isolated(before[i].primary_id) ? 1 : 0));
+        EXPECT_EQ(after[i].cold_epoch, before[i].cold_epoch);
+        EXPECT_EQ(after[i].state, kStable);
+        EXPECT_EQ(route->entries[i].owner_id, after[i].primary_id);
+        EXPECT_EQ(route->entries[i].epoch, after[i].epoch);
+        EXPECT_EQ(route->entries[i].state, kStable);
+        if (!isolated(before[i].primary_id)) {
+            EXPECT_EQ(after[i].primary_id, before[i].primary_id);
+        }
+    }
+
+    // Mount write capacity through an endpoint that still reaches quorum.
+    // The reads below still check original allocations across the takeover.
+    const auto survivor_store = AddWriteStore("default", MasterId(3));
+    ASSERT_TRUE(survivor_store) << clientError();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        MasterClient old_owner(generate_uuid());
+        ST_ASSERT_OK(old_owner.Connect(MasterId(i)));
+        const auto stale_read = old_owner.ExistKey(keys[i]);
+        ASSERT_FALSE(stale_read);
+        EXPECT_TRUE(stale_read.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
+                    stale_read.error() == ErrorCode::PARTITION_NOT_OWNED);
+        ASSERT_TRUE(WaitGetEquals(keys[i], "before"));
+        const auto fresh = NewKeyOnPartition(PartitionOf(keys[i]));
+        ASSERT_FALSE(fresh.empty());
+        ASSERT_TRUE(cluster().WaitForExpectedResult(
+            [&] { return PutOnSegment(fresh, "after", survivor_store->segment) ==
+                         ErrorCode::OK; },
+            kDefaultWaitMs, 500));
+        ASSERT_TRUE(WaitGetEquals(fresh, "after"));
+    }
+    cluster().ContEtcd();
+    ASSERT_EQ(WaitForMembership(5).size(), 5u);
+    for (const auto& key : keys) {
+        ASSERT_TRUE(WaitGetEquals(key, "before"));
+    }
+}
+
 TEST_P(SubmasterElectionFaultTest, OnlyFailedOwnerMovesPartitions) {
     const auto members = LoadMasters();
     ASSERT_EQ(members.size(), 3u);
@@ -719,7 +820,9 @@ TEST_P(SubmasterCorrelatedFaultTest,
                                                  "CvmController became leader"))
             << cluster().MasterLog(observer);
     }
-    EXPECT_EQ(Get(unaffected_key), std::optional<std::string>("unaffected"));
+    // Use an RPC that needs SubMaster metadata even though this partition's
+    // owner is still alive. Validate its bytes after quorum returns.
+    EXPECT_EQ(Exists(unaffected_key), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
     cluster().ContEtcd();
     ASSERT_TRUE(cluster().WaitForExpectedResult([&] { return ProbeEtcd(); },

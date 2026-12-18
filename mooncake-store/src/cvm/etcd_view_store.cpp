@@ -1,5 +1,7 @@
 #include <algorithm>
 #include "cvm/etcd_view_store.h"
+
+#include "ha/submaster_watchdog.h"
 #include "cvm/ha_policy.h"
 #include "ha/oplog/oplog_batch_types.h"
 
@@ -579,8 +581,8 @@ ErrorCode EtcdViewStore::RegisterMaster(const std::string& cluster_namespace,
         return err;
     }
     EtcdRevisionId revision = 0;
-    err = EtcdHelper::CreateWithLease(key.data(), key.size(), value.data(),
-                                      value.size(), lease_id, revision);
+    err = watchdog::RegisterMember(cluster_namespace, reg.master_id, key,
+                                   value, lease_id, revision);
     if (err == ErrorCode::OK && registration_revision) {
         *registration_revision = revision;
     }

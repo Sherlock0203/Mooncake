@@ -1,5 +1,7 @@
 #include "cvm/cvm_controller.h"
 
+#include "ha/submaster_watchdog.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -1292,6 +1294,7 @@ bool CvmController::ReconcileAssignments(
                     return changed;
                 }
                 changed = true;
+                watchdog::HealthSocket::ReportCvmProgress();
                 if (partition_id == 31 && existing.empty()) {
                     TestFailPoint::Wait("cvm_after_first_bootstrap_batch");
                 }
@@ -1304,6 +1307,7 @@ bool CvmController::ReconcileAssignments(
             return changed;
         }
         changed = true;
+        watchdog::HealthSocket::ReportCvmProgress();
     }
     if (!initial_batch.empty() && running_.load()) {
         if (EtcdViewStore::CreatePartitionAssignments(ns, initial_batch,
@@ -1399,6 +1403,7 @@ bool CvmController::ReconcileAssignments(
         return check->second;
     };
     for (const auto& a : assignments) {
+        watchdog::HealthSocket::ReportCvmProgress();
         PartitionAssign result;
         const auto record = std::make_pair(a.primary_id, a.partition_id);
         const bool migrating =
@@ -2024,6 +2029,7 @@ void CvmController::HealthLoop() {
         if (etcd_down) {
             registration_reconciled_.store(false);
         }
+        watchdog::HealthSocket::ReportEtcd(!etcd_down);
         if (etcd_unavailable_.exchange(etcd_down) != etcd_down) {
             LOG(WARNING) << "event=cvm_etcd_health namespace="
                          << config_.cluster_namespace
@@ -3151,6 +3157,7 @@ void CvmController::LeaderLoop() {
                 });
             if (elected != members.end()) {
                 if (RefreshLeadership(&*elected, key_revision)) {
+                    (void)TestFailPoint::Wait("cvm_watchdog_control_loop");
                     LeaderTick(members);
                 } else {
                     retry = !CanServe();
@@ -3185,6 +3192,7 @@ void CvmController::LeaderLoop() {
             replay_workers_.clear();
         }
         std::unique_lock<std::mutex> lock(leader_cv_mutex_);
+        watchdog::HealthSocket::ReportCvm(IsLeader(), registration_revision_.load());
         leader_cv_.wait_for(lock, retry ? kLeaderProbeInterval
                                         : kElectionAuditInterval,
                             [this] { return leader_wake_ || !running_.load(); });

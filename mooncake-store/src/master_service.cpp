@@ -10091,6 +10091,10 @@ auto MasterService::PutEndInternal(const UUID& client_id,
         route != ErrorCode::OK) {
         return tl::make_unexpected(route);
     }
+#ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
+    // Hold a real business worker after the route check and before publishing.
+    (void)TestFailPoint::Wait("watchdog_put_end_after_route_check");
+#endif
     SpDiag::PerfPoint pt_shard_lock_wait(
         PerfKey::MASTER_PUT_END_SHARD_LOCK_WAIT, SpDiag::PerfLevel::MODULE);
     pt_shard_lock_wait.Start();
