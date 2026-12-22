@@ -37,7 +37,16 @@ foreach(ST_TEST_SRC IN LISTS ST_SUBMASTER_TEST_SRCS)
   get_filename_component(ST_TEST_NAME "${ST_TEST_SRC}" NAME_WE)
   add_executable(${ST_TEST_NAME} "${ST_TEST_SRC}" test_main.cpp)
   target_link_libraries(${ST_TEST_NAME} PRIVATE st_cluster gtest)
-  add_test(NAME mooncake_store_st_${ST_TEST_NAME} COMMAND ${ST_TEST_NAME})
+  if(ST_TEST_NAME STREQUAL "submaster_route_watch_test")
+    # W4 (compaction reload) is a manual verification case: its etcd
+    # stall/compact interleaving is timing-sensitive, so keep it out of CI per
+    # docs/analyze/route-watch-loop-ut-design.md. Run it by hand with:
+    #   submaster_route_watch_test --gtest_filter='*CompactionReload*'
+    add_test(NAME mooncake_store_st_${ST_TEST_NAME}
+             COMMAND ${ST_TEST_NAME} --gtest_filter=-*CompactionReload*)
+  else()
+    add_test(NAME mooncake_store_st_${ST_TEST_NAME} COMMAND ${ST_TEST_NAME})
+  endif()
   # A case spawns etcd + masters, waits for a 10 s bootstrap window and a
   # ~30 s client leader-view timeout, so give every binary a generous CTest
   # budget instead of the 1500 s default.

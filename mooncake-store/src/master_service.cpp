@@ -3874,7 +3874,8 @@ MasterService::BuildPartitionMetadataExport(uint16_t /*slot*/,
 tl::expected<std::vector<PartitionMetadataExport>, ErrorCode>
 MasterService::BuildPartitionMetadataExportBatch(uint16_t /*first*/,
                                                  uint16_t /*last*/,
-                                                 bool /*require_not_owned*/) {
+                                                 bool /*require_not_owned*/,
+                                                 std::string_view /*migration_target*/) {
     return std::vector<PartitionMetadataExport>{};
 }
 
