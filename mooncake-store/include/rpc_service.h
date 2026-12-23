@@ -437,7 +437,8 @@ class WrappedMasterService {
     ErrorCode MaterializeCvmPartition(
         uint32_t partition_id, uint64_t epoch,
         const std::vector<StandbyObjectEntry>& objects,
-        const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments);
+        const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments,
+        const std::vector<cvm::SegmentDescriptor>* segment_descriptors = nullptr);
 
     // CVM slot ownership publishing, driven by the HA supervisor. These
     // forward to the wrapped MasterService (NOT RPC endpoints).

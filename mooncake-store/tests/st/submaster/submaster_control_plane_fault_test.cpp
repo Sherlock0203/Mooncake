@@ -203,6 +203,11 @@ TEST_F(SubmasterIsolatedOwnerTest, LosingOnlyEtcdFencesTheOldOwner) {
     EXPECT_EQ(after->epoch, assigned->epoch + 1);
     EXPECT_EQ(after->cold_epoch, assigned->cold_epoch);
     EXPECT_EQ(FenceValue(partition), after->primary_id + "|" + std::to_string(after->epoch));
+    // The setup mounts and unmounts a segment after recording the original
+    // object cursor. Compare around the stale write once ownership is fenced.
+    const auto fenced_durable = DurableBatchId(partition);
+    ASSERT_TRUE(fenced_durable);
+    EXPECT_GE(*fenced_durable, *durable);
     const auto stale_read = old_primary.ExistKey(key);
     ASSERT_FALSE(stale_read);
     EXPECT_TRUE(stale_read.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
@@ -215,14 +220,14 @@ TEST_F(SubmasterIsolatedOwnerTest, LosingOnlyEtcdFencesTheOldOwner) {
                 stale_end.error() == ErrorCode::PARTITION_NOT_OWNED ||
                 stale_end.error() == ErrorCode::STALE_ROUTE)
         << toString(stale_end.error());
-    EXPECT_EQ(DurableBatchId(partition), durable);
+    EXPECT_EQ(DurableBatchId(partition), fenced_durable);
     ASSERT_TRUE(WaitGetEquals(key, "durable-before-isolation"));
     EXPECT_EQ(Exists(inflight), ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(Get(control), "unaffected-partition");
     ASSERT_EQ(PutOnSegment(fresh, "write-from-new-owner", store->segment), ErrorCode::OK);
     ASSERT_TRUE(WaitGetEquals(fresh, "write-from-new-owner"));
     ASSERT_TRUE(cluster().WaitForExpectedResult(
-        [&] { return DurableBatchId(partition) > durable; }, kDefaultWaitMs));
+        [&] { return DurableBatchId(partition) > fenced_durable; }, kDefaultWaitMs));
 
     cluster().ContEtcd();
     ASSERT_EQ(WaitForMembership(3).size(), 3u);

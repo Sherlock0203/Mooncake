@@ -1458,6 +1458,49 @@ func EtcdStoreGetWithPrefixWrapper(prefix *C.char, prefixSize C.int, keys **C.ch
 	return 0
 }
 
+type storeKVPair struct {
+	Key            string `json:"key"`
+	Value          string `json:"value"`
+	CreateRevision int64  `json:"create_revision"`
+	ModRevision    int64  `json:"mod_revision"`
+}
+
+//export EtcdStoreGetKeysAsJsonWrapper
+func EtcdStoreGetKeysAsJsonWrapper(keys **C.char, sizes *C.int, count C.int, outJson **C.char, outJsonSize *C.int, errMsg **C.char) int {
+	cli := getStoreClient()
+	if cli == nil || count <= 0 || count > 96 {
+		*errMsg = C.CString("invalid etcd batch read or uninitialized client")
+		return -1
+	}
+	keyList := unsafe.Slice(keys, int(count))
+	sizeList := unsafe.Slice(sizes, int(count))
+	ops := make([]clientv3.Op, 0, len(keyList))
+	for i, key := range keyList {
+		ops = append(ops, clientv3.OpGet(C.GoStringN(key, sizeList[i])))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := cli.Txn(ctx).Then(ops...).Commit()
+	if err != nil {
+		*errMsg = C.CString(err.Error())
+		return -1
+	}
+	kvs := make([]storeKVPair, 0, len(ops))
+	for _, op := range resp.Responses {
+		for _, kv := range op.GetResponseRange().Kvs {
+			kvs = append(kvs, storeKVPair{Key: string(kv.Key), Value: string(kv.Value), CreateRevision: kv.CreateRevision, ModRevision: kv.ModRevision})
+		}
+	}
+	raw, err := json.Marshal(kvs)
+	if err != nil {
+		*errMsg = C.CString(err.Error())
+		return -1
+	}
+	*outJson = C.CString(string(raw))
+	*outJsonSize = C.int(len(raw))
+	return 0
+}
+
 //export EtcdStoreGetRangeAsJsonWrapper
 func EtcdStoreGetRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, outJson **C.char, outJsonSize *C.int, revisionId *C.longlong, errMsg **C.char) int {
 	return etcdStoreGetRangeAsJson(startKey, startKeySize, endKey, endKeySize, limit, outJson, outJsonSize, revisionId, errMsg, false)
@@ -1502,15 +1545,9 @@ func etcdStoreGetRangeAsJson(startKey *C.char, startKeySize C.int, endKey *C.cha
 		*revisionId = 0
 	}
 
-	type kvPair struct {
-		Key            string `json:"key"`
-		Value          string `json:"value"`
-		CreateRevision int64  `json:"create_revision"`
-		ModRevision    int64  `json:"mod_revision"`
-	}
-	kvs := make([]kvPair, 0, len(resp.Kvs))
+	kvs := make([]storeKVPair, 0, len(resp.Kvs))
 	for _, kv := range resp.Kvs {
-		kvs = append(kvs, kvPair{Key: string(kv.Key), Value: string(kv.Value), CreateRevision: kv.CreateRevision, ModRevision: kv.ModRevision})
+		kvs = append(kvs, storeKVPair{Key: string(kv.Key), Value: string(kv.Value), CreateRevision: kv.CreateRevision, ModRevision: kv.ModRevision})
 	}
 	b, jerr := json.Marshal(kvs)
 	if jerr != nil {

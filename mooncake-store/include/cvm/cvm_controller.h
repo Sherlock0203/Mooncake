@@ -9,6 +9,7 @@
 #include <set>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -69,7 +70,7 @@ class CvmController {
         std::string master_id;
         std::string address;  // RPC endpoint of this master.
         MasterRole role = MasterRole::kPrimary;
-        int64_t registration_lease_ttl_sec = 3;
+        int64_t registration_lease_ttl_sec = 2;
 
         // CvmHttpServer（外部 HTTP 接口）配置；http_port == 0 表示不启动。
         std::string http_host = "0.0.0.0";
@@ -159,6 +160,8 @@ class CvmController {
         const std::vector<MasterRegistration>& members);
     ErrorCode ReportPartitionReady(uint32_t partition_id, uint64_t epoch,
                                    bool history_lost = false);
+    ErrorCode ReportAdoptedPartitionsReady(
+        std::span<const PartitionAssign> assignments);
     void NotifyRebalanceControlChanged();
 
     // etcd lease id backing this master's registration. Callers may reuse it

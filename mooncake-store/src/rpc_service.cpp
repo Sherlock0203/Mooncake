@@ -2424,9 +2424,10 @@ tl::expected<bool, ErrorCode> WrappedMasterService::TrySelfRecoverFromOpLog() {
 ErrorCode WrappedMasterService::MaterializeCvmPartition(
     uint32_t partition_id, uint64_t epoch,
     const std::vector<StandbyObjectEntry>& objects,
-    const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments) {
-    return master_service_.MaterializeCvmPartition(partition_id, epoch, objects,
-                                                   vsegments);
+    const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments,
+    const std::vector<cvm::SegmentDescriptor>* segment_descriptors) {
+    return master_service_.MaterializeCvmPartition(
+        partition_id, epoch, objects, vsegments, segment_descriptors);
 }
 
 void WrappedMasterService::SetCvmLeaseId(EtcdLeaseId lease_id) {

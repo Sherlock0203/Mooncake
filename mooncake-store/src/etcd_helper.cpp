@@ -555,6 +555,35 @@ ErrorCode EtcdHelper::Create(const char* key, const size_t key_size,
     return ErrorCode::OK;
 }
 
+ErrorCode EtcdHelper::GetKeysAsJson(std::span<const std::string> keys,
+                                       std::string& json) {
+    if (keys.empty() || keys.size() > kMaxBatchReadKeys) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    std::vector<char*> data;
+    std::vector<int> sizes;
+    data.reserve(keys.size());
+    sizes.reserve(keys.size());
+    for (const auto& key : keys) {
+        data.push_back(const_cast<char*>(key.data()));
+        sizes.push_back(static_cast<int>(key.size()));
+    }
+    char* error = nullptr;
+    char* output = nullptr;
+    int size = 0;
+    const auto result = EtcdStoreGetKeysAsJsonWrapper(
+        data.data(), sizes.data(), static_cast<int>(keys.size()), &output,
+        &size, &error);
+    if (result != 0) {
+        LOG(WARNING) << "etcd batch read failed: " << error;
+        free(error);
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    json.assign(output, size);
+    free(output);
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdHelper::GetRangeAsJson(
     const char* start_key, const size_t start_key_size, const char* end_key,
     const size_t end_key_size, size_t limit, std::string& json,
@@ -935,6 +964,10 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
     (void)delete_keys;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::GetKeysAsJson(std::span<const std::string>, std::string&) {
+    return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
 }
 
 ErrorCode EtcdHelper::GetRangeAsJson(

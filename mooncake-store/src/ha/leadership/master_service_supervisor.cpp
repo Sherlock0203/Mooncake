@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -25,7 +26,9 @@
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "ha/leadership/leader_label_reconciler.h"
 #include "ha/kv/ha_kv_backend_factory.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_storage.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/oplog/partition_oplog_replica.h"
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
@@ -54,6 +57,7 @@ namespace {
 
 constexpr auto kLabelReconcileRetryInterval = std::chrono::seconds(1);
 constexpr auto kShutdownPollInterval = std::chrono::milliseconds(100);
+constexpr auto kWarmAdoptionRefreshInterval = std::chrono::milliseconds(50);
 constexpr auto kSupervisorRetryInterval = std::chrono::seconds(1);
 constexpr auto kRenewCheckInterval = std::chrono::seconds(1);
 constexpr auto kAcquireRetryInterval = std::chrono::seconds(1);
@@ -888,21 +892,16 @@ class PartitionStandbyRuntime {
                 controller_->RegistrationRevision()) == ErrorCode::OK;
     }
 
-    void InstallAdoption(const cvm::PartitionAssign& assignment,
-                         ReplicaState& state) {
-        if (state.reported_epoch == assignment.epoch || !state.replica ||
-            !state.replica->caught_up()) {
-            return;
-        }
+    bool MaterializeAdoption(
+        const cvm::PartitionAssign& assignment, ReplicaState& state,
+        const std::vector<cvm::SegmentDescriptor>* descriptors = nullptr) {
         std::lock_guard<std::mutex> lock(service_mutex_);
-        if (!service_) {
-            return;
-        }
+        if (!service_) return false;
         std::vector<StandbyObjectEntry> objects;
         state.replica->SnapshotObjects(objects);
         const auto error = service_->MaterializeCvmPartition(
             assignment.partition_id, assignment.epoch, objects,
-            state.replica->VSegments());
+            state.replica->VSegments(), descriptors);
         if (error != ErrorCode::OK) {
             LOG_EVERY_N(WARNING, 100)
                 << "event=partition_install_failed namespace="
@@ -913,12 +912,122 @@ class PartitionStandbyRuntime {
                 << " assignment_rev=" << assignment.mod_revision
                 << " batch=" << state.replica->cursor().batch_id
                 << " error=" << error;
+        }
+        return error == ErrorCode::OK;
+    }
+
+    void InstallAdoption(const cvm::PartitionAssign& assignment,
+                         ReplicaState& state) {
+        if (state.reported_epoch == assignment.epoch || !state.replica ||
+            !state.replica->caught_up()) {
             return;
         }
-        if (controller_->ReportPartitionReady(
-                assignment.partition_id, assignment.epoch) == ErrorCode::OK) {
+        if (MaterializeAdoption(assignment, state) &&
+            controller_->ReportPartitionReady(assignment.partition_id,
+                                              assignment.epoch) == ErrorCode::OK) {
             state.reported_epoch = assignment.epoch;
         }
+    }
+
+    void InstallWarmAdoptions(const cvm::PartitionAssignmentsView& view,
+                              std::map<uint32_t, ReplicaState>& replicas) {
+        const auto& cluster = config_.cluster_id;
+        const auto& self = config_.local_hostname;
+        struct WarmAdoption {
+            const cvm::PartitionAssign* assignment;
+            ReplicaState* state;
+            std::string fence;
+            std::string durable;
+            std::string floor;
+        };
+        std::vector<WarmAdoption> candidates;
+        std::vector<std::string> keys;
+        for (const auto& a : view.assigns()) {
+            if (a.primary_id != self || a.cold_epoch == a.epoch ||
+                a.state != static_cast<int32_t>(cvm::PartitionState::kMigrating) ||
+                !a.migrating_to_id.empty() || a.recovery_source_id.empty()) {
+                continue;
+            }
+            const auto found = replicas.find(a.partition_id);
+            if (found == replicas.end()) continue;
+            auto& state = found->second;
+            if (state.reported_epoch == a.epoch || !state.replica ||
+                !state.replica->caught_up() ||
+                state.replica_cold_epoch != a.cold_epoch) {
+                continue;
+            }
+            const auto source = PartitionOpLogSourceId(a.partition_id);
+            auto& candidate = candidates.emplace_back(
+                &a, &state, cvm::PartitionOpLogFenceKey(cluster, a.partition_id),
+                BuildDurablePrefixKey(cluster, source),
+                BuildBatchOpLogSnapshotCompactionFloorKey(cluster, source));
+            keys.push_back(candidate.fence);
+            keys.push_back(candidate.durable);
+            keys.push_back(candidate.floor);
+        }
+        if (candidates.empty()) return;
+        std::map<std::string, cvm::EtcdViewStore::RevisionedValue> values;
+        if (cvm::EtcdViewStore::LoadExactValues(keys, values) != ErrorCode::OK) {
+            return;
+        }
+        std::vector<cvm::SegmentDescriptor> descriptors;
+        ViewVersionId revision = 0;
+        if (cvm::EtcdViewStore::LoadAllSegmentDescriptors(
+                cluster, descriptors, revision) != ErrorCode::OK) {
+            return;
+        }
+        std::vector<cvm::PartitionAssign> ready;
+        const auto publish = [&] {
+            if (!ready.empty() &&
+                controller_->ReportAdoptedPartitionsReady(ready) == ErrorCode::OK) {
+                for (const auto& a : ready) {
+                    replicas.at(a.partition_id).reported_epoch = a.epoch;
+                }
+            }
+            ready.clear();
+        };
+        for (const auto& candidate : candidates) {
+            if (ReplayCancelled()) return;
+            const auto& a = *candidate.assignment;
+            auto& replica = *candidate.state->replica;
+            const auto fence = values.find(candidate.fence);
+            if (fence == values.end() ||
+                fence->second.value != cvm::PartitionOpLogFenceValue(self, a.epoch)) {
+                continue;
+            }
+            // The fenced owner cannot advance the old stream. Only reuse the
+            // in-memory state when its cursor matches this fenced read exactly.
+            DurablePrefix durable;
+            const auto prefix = values.find(candidate.durable);
+            if (prefix == values.end()) {
+                if (replica.stream_present()) continue;
+            } else if (!DecodeDurablePrefix(prefix->second.value, &durable)) {
+                continue;
+            }
+            if (replica.cursor() != durable) continue;
+            const auto floor = values.find(candidate.floor);
+            if (floor != values.end()) {
+                uint64_t batch = 0;
+                const auto& value = floor->second.value;
+                const auto* end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, batch);
+                if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                    batch > durable.batch_id) {
+                    continue;
+                }
+            }
+#ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
+            TestFailPoint::Wait("partition_before_replay_" +
+                                std::to_string(a.partition_id));
+#endif
+            if (MaterializeAdoption(a, *candidate.state, &descriptors)) {
+                ready.push_back(a);
+                if (ready.size() == cvm::EtcdViewStore::kPartitionRecoveryBatchSize) {
+                    publish();
+                }
+            }
+        }
+        publish();
     }
 
     void Loop() {
@@ -959,8 +1068,14 @@ class PartitionStandbyRuntime {
             (void)snapshot_rpc->Start(cluster, self);
         }
         const std::function<bool()> cancelled = [this] { return ReplayCancelled(); };
+        const bool warm_adoptions = backend && controller_->Layout().fixed_partitions();
         while (!cancelled()) {
+            const auto scan_generation = controller_->GetCachedAssignmentGeneration();
+            auto adoption_generation = scan_generation;
             const auto view = controller_->BuildPartitionAssignmentsView();
+            if (warm_adoptions) {
+                InstallWarmAdoptions(view, replicas);
+            }
             std::set<uint32_t> active;
             std::vector<std::pair<cvm::PartitionSnapshotJob, std::string>> jobs;
             if (store) {
@@ -968,9 +1083,23 @@ class PartitionStandbyRuntime {
                     cluster, jobs, controller_->Layout().fixed_partitions());
             }
             const auto now = std::chrono::steady_clock::now();
+            auto refresh_adoptions_at = now + kWarmAdoptionRefreshInterval;
             for (const auto& assignment : view.assigns()) {
                 if (cancelled()) {
                     break;
+                }
+                if (warm_adoptions && std::chrono::steady_clock::now() >=
+                                          refresh_adoptions_at) {
+                    // A long replay scan must not delay adoptions published
+                    // after its assignment snapshot was taken.
+                    const auto generation = controller_->GetCachedAssignmentGeneration();
+                    if (generation != adoption_generation) {
+                        adoption_generation = generation;
+                        InstallWarmAdoptions(
+                            controller_->BuildPartitionAssignmentsView(), replicas);
+                    }
+                    refresh_adoptions_at = std::chrono::steady_clock::now() +
+                                           kWarmAdoptionRefreshInterval;
                 }
                 const auto partition_id = assignment.partition_id;
                 const bool owner = assignment.primary_id == self;
@@ -993,6 +1122,9 @@ class PartitionStandbyRuntime {
                     assignment.state ==
                         static_cast<int32_t>(cvm::PartitionState::kMigrating) &&
                     assignment.migrating_to_id.empty();
+                if (adopting && state.reported_epoch == assignment.epoch) {
+                    continue;
+                }
                 if (backend) {
                     if (state.replica &&
                         (state.replica_cold_epoch != assignment.cold_epoch ||
@@ -1125,13 +1257,17 @@ class PartitionStandbyRuntime {
                     InstallAdoption(assignment, state);
                 }
             }
-            for (auto it = replicas.begin(); it != replicas.end();) {
-                if (active.count(it->first)) {
-                    ++it;
-                    continue;
+            // If the scan observed a newer assignment snapshot, let the
+            // next pass retire replicas against that snapshot.
+            if (!warm_adoptions || adoption_generation == scan_generation) {
+                for (auto it = replicas.begin(); it != replicas.end();) {
+                    if (active.count(it->first)) {
+                        ++it;
+                        continue;
+                    }
+                    ClearSnapshotReplayGap(it->first, it->second);
+                    it = replicas.erase(it);
                 }
-                ClearSnapshotReplayGap(it->first, it->second);
-                it = replicas.erase(it);
             }
             if (store) {
                 const auto degraded = std::count_if(
@@ -1144,8 +1280,12 @@ class PartitionStandbyRuntime {
                     });
             }
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait_for(lock, std::chrono::milliseconds(500),
-                         [&] { return stop_.load(); });
+            cv_.wait_for(lock, std::chrono::milliseconds(500), [&] {
+                return stop_.load() ||
+                       (warm_adoptions &&
+                        controller_->GetCachedAssignmentGeneration() !=
+                            adoption_generation);
+            });
         }
         HAMetricManager::instance().update_submaster_runtime(
             [](auto& metrics) { metrics.snapshot_degraded_partitions = 0; });

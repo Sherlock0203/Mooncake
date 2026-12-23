@@ -1330,7 +1330,8 @@ class MasterService {
     ErrorCode MaterializeCvmPartition(
         uint32_t partition_id, uint64_t epoch,
         const std::vector<StandbyObjectEntry>& objects,
-        const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments);
+        const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments,
+        const std::vector<cvm::SegmentDescriptor>* segment_descriptors = nullptr);
 
     /**
      * @brief Query the status of a task

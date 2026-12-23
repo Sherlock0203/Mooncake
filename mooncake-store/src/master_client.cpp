@@ -1245,14 +1245,24 @@ ErrorCode MasterClient::LoadRoutingFromEtcd(
         return err;
     }
 
+    bool enable_cvm_policy = false;
     {
         std::lock_guard<std::mutex> lock(routing_config_mutex_);
+        if (routing_cluster_namespace_.empty()) {
+            // A routed client can use the next route revision on its next RPC.
+            // Do not strand its caller retrying the failed destination's pool.
+            const auto config = detail::MakeMasterRpcClientPoolConfig(true);
+            client_accessor_.SetConfig(config);
+            targeted_accessor_.SetConfig(config);
+            enable_cvm_policy = true;
+        }
         if (routing_cluster_namespace_ != cluster_namespace) {
             partition_router_.Clear();
             route_revision_ = 0;
             routing_cluster_namespace_ = cluster_namespace;
         }
     }
+    if (enable_cvm_policy) EnableHaConnectionPolicy();
     EtcdRevisionId read_revision = 0;
     return ReloadRouteTable(true, read_revision);
 }

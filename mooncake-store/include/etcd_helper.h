@@ -3,6 +3,7 @@
 #include <glog/logging.h>
 #include <ylt/util/tl/expected.hpp>
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -230,6 +231,11 @@ class EtcdHelper {
      */
     static ErrorCode Create(const char* key, const size_t key_size,
                             const char* value, const size_t value_size);
+
+    static constexpr size_t kMaxBatchReadKeys = 96;
+    // One linearizable read-only transaction. Missing keys are omitted.
+    static ErrorCode GetKeysAsJson(std::span<const std::string> keys,
+                                   std::string& json);
 
     /*
      * @brief Range get in etcd and return result as a JSON array string.

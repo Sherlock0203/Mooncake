@@ -212,6 +212,17 @@ class RpcClientPool {
         return client_pool_;
     }
 
+    void SetConfig(PoolConfig config) {
+        std::lock_guard<std::shared_mutex> lock(mutex_);
+        config.host_alive_detect_duration = std::chrono::seconds(0);
+        config_ = std::move(config);
+        pools_.clear();
+        if (!address_.empty()) {
+            client_pool_ = SharedPoolRegistry(address_);
+            pools_.emplace(address_, client_pool_);
+        }
+    }
+
     std::shared_ptr<ClientPool> GetClientPool() const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
         return client_pool_;

@@ -17796,7 +17796,8 @@ std::chrono::milliseconds MasterService::ColdAllocationGrace() const {
 ErrorCode MasterService::MaterializeCvmPartition(
     uint32_t partition_id, uint64_t epoch,
     const std::vector<StandbyObjectEntry>& objects,
-    const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments) {
+    const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments,
+    const std::vector<cvm::SegmentDescriptor>* segment_descriptors) {
     if (!cvm_controller_) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
@@ -17831,18 +17832,19 @@ ErrorCode MasterService::MaterializeCvmPartition(
             partition_objects.push_back(object);
         }
     }
-    std::vector<cvm::SegmentDescriptor> descriptors;
-    ViewVersionId revision = 0;
-    const auto descriptor_error = cvm::EtcdViewStore::LoadAllSegmentDescriptors(
-        cluster_id_, descriptors, revision);
-    if (descriptor_error != ErrorCode::OK) {
-        return descriptor_error;
+    std::vector<cvm::SegmentDescriptor> loaded_descriptors;
+    if (!segment_descriptors) {
+        ViewVersionId revision = 0;
+        const auto descriptor_error = cvm::EtcdViewStore::LoadAllSegmentDescriptors(
+            cluster_id_, loaded_descriptors, revision);
+        if (descriptor_error != ErrorCode::OK) return descriptor_error;
+        segment_descriptors = &loaded_descriptors;
     }
     // These descriptors are published by the registered-memory mount paths.
     // The medium is a placement tag, including wildcard and device locations.
     std::vector<StandbySegmentInfo> segments;
-    segments.reserve(descriptors.size());
-    for (const auto& descriptor : descriptors) {
+    segments.reserve(segment_descriptors->size());
+    for (const auto& descriptor : *segment_descriptors) {
         segments.push_back({descriptor.segment_name, descriptor.te_endpoint,
                             descriptor.capacity, true, {}});
     }

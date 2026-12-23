@@ -544,6 +544,92 @@ TEST(CvmControllerHaTest, BootstrapElectsEarliestLeaderAndBuildsTopology) {
     harness->StopAll();
 }
 
+TEST(CvmControllerHaTest, RecoveryBatchKeepsAssignmentsFencesAndRoutesAtomic) {
+    const auto reason = GetEtcdSkipReason();
+    if (reason) GTEST_SKIP() << *reason;
+    auto harness = MakeHarness("recovery_batch");
+    StartAbc(harness.get());
+    ASSERT_TRUE(harness->AwaitBootstrapped());
+    const auto assignments = harness->Assigns();
+    ASSERT_EQ(assignments.size(), cvm::kPartitionCount);
+    const auto first = assignments.at(1);
+    const auto second = assignments.at(4);
+    ASSERT_EQ(first.primary_id, "B");
+    ASSERT_EQ(second.primary_id, "B");
+    const cvm::CvmWriteFence fence{
+        "A", harness->controllers.at("A")->RegistrationRevision()};
+
+    const auto adoption = [](PartitionAssign current) {
+        current.primary_id = "C";
+        current.standby_ids = {"A"};
+        current.state = static_cast<int32_t>(PartitionState::kMigrating);
+        current.recovery_source_id = "B";
+        ++current.epoch;
+        return EtcdViewStore::PartitionRecoveryUpdate{std::move(current), {}};
+    };
+    std::vector updates{adoption(first), adoption(second)};
+    const auto first_key = cvm::AssignmentKey(harness->ns, first.partition_id);
+    const auto second_key = cvm::AssignmentKey(harness->ns, second.partition_id);
+    std::vector<std::string> keys{first_key};
+    for (size_t i = 0; i < mooncake::EtcdHelper::kMaxBatchReadKeys; ++i) {
+        keys.push_back(cvm::CvmNamespaceRoot(harness->ns) + "missing/" +
+                       std::to_string(i));
+    }
+    keys.push_back(second_key);
+    std::map<std::string, EtcdViewStore::RevisionedValue> read;
+    ASSERT_EQ(EtcdViewStore::LoadExactValues(keys, read), ErrorCode::OK);
+    ASSERT_EQ(read.size(), 2u);
+    EXPECT_EQ(read.at(first_key).revision, first.mod_revision);
+    EXPECT_EQ(read.at(second_key).revision, second.mod_revision);
+    const auto check_persisted = [&](const PartitionAssign& a) {
+        PartitionAssign observed;
+        ViewVersionId revision = 0;
+        ASSERT_EQ(EtcdViewStore::LoadPartitionAssign(
+                      harness->ns, a.partition_id, observed, revision),
+                  ErrorCode::OK);
+        EXPECT_EQ(observed.primary_id, a.primary_id);
+        EXPECT_EQ(observed.state, a.state);
+        EXPECT_EQ(observed.epoch, a.epoch);
+        EXPECT_EQ(harness->FenceValue(a.partition_id),
+                  cvm::PartitionOpLogFenceValue(a.primary_id, a.epoch));
+        RouteTable routes;
+        std::string raw;
+        ASSERT_EQ(EtcdViewStore::LoadRouteTable(harness->ns, routes, raw),
+                  ErrorCode::OK);
+        ASSERT_EQ(routes.entries.size(), cvm::kPartitionCount);
+        const auto& route = routes.entries.at(a.partition_id);
+        EXPECT_EQ(route.partition_id, a.partition_id);
+        EXPECT_EQ(route.owner_id, a.primary_id);
+        EXPECT_EQ(route.state, a.state);
+        EXPECT_EQ(route.epoch, a.epoch);
+    };
+
+    --updates.back().assignment.mod_revision;
+    EXPECT_EQ(EtcdViewStore::CASPartitionRecoveryBatch(harness->ns, updates, fence),
+              ErrorCode::STALE_ROUTE);
+    ASSERT_NO_FATAL_FAILURE(check_persisted(first));
+    ASSERT_NO_FATAL_FAILURE(check_persisted(second));
+
+    ++updates.back().assignment.mod_revision;
+    using Compare = EtcdHelper::TxnCompareKind;
+    const auto registration = cvm::MasterRegistrationKey(harness->ns, "A");
+    updates.front().compares.push_back(
+        {registration, Compare::kCreateRevisionEquals, {}, fence.term});
+    updates.back().compares.push_back(
+        {registration, Compare::kCreateRevisionEquals, {}, fence.term - 1});
+    EXPECT_EQ(EtcdViewStore::CASPartitionRecoveryBatch(harness->ns, updates, fence),
+              ErrorCode::STALE_ROUTE);
+    ASSERT_NO_FATAL_FAILURE(check_persisted(first));
+    ASSERT_NO_FATAL_FAILURE(check_persisted(second));
+
+    updates.back().compares.back().expected_revision = fence.term;
+    ASSERT_EQ(EtcdViewStore::CASPartitionRecoveryBatch(harness->ns, updates, fence),
+              ErrorCode::OK);
+    for (const auto& update : updates) {
+        ASSERT_NO_FATAL_FAILURE(check_persisted(update.assignment));
+    }
+}
+
 TEST(CvmControllerHaTest, StoreLeaseExpiryIsolatesAndRenewalRecovers) {
     const auto reason = GetEtcdSkipReason();
     if (reason) GTEST_SKIP() << *reason;

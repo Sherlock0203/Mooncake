@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -148,6 +149,21 @@ class EtcdViewStore {
         const std::vector<int64_t>* migration_failures_ms = nullptr,
         std::vector<EtcdHelper::TxnCompare> compares = {});
 
+    struct PartitionRecoveryUpdate {
+        // New assignment. mod_revision is the expected revision before the update.
+        PartitionAssign assignment;
+        std::vector<EtcdHelper::TxnCompare> compares;
+    };
+
+    // Four writes per partition plus one route-table write fit in a bounded txn.
+    static constexpr size_t kPartitionRecoveryBatchSize = 28;
+    // Changes recovery state, OpLog fences and the corresponding route entries
+    // in one term-fenced transaction.
+    static ErrorCode CASPartitionRecoveryBatch(
+        const std::string& cluster_namespace,
+        std::span<const PartitionRecoveryUpdate> updates,
+        const CvmWriteFence& fence);
+
     // ---- Partition 路由（§5.2 vsegment 预留接口，仅存 owner + epoch）----
     // 注意：ETCD 只保存路由（owner + epoch），不保存 free extents / 完整 view。
     // 方法体由 vsegment 实现方落地，此处仅冻结方法签名。
@@ -171,6 +187,14 @@ class EtcdViewStore {
         uint64_t expected_route_epoch, const std::string& new_owner_submaster_id,
         partition::PartitionState new_state,
         const std::string& target_submaster_id, partition::PartitionRoute& out);
+
+    struct RevisionedValue {
+        std::string value;
+        EtcdRevisionId revision;
+    };
+    static ErrorCode LoadExactValues(
+        std::span<const std::string> keys,
+        std::map<std::string, RevisionedValue>& values);
 
     // ---- Watch ----
     using WatchCallback = void (*)(void*, const char*, size_t, const char*,
